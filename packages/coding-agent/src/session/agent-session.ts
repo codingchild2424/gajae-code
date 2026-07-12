@@ -7418,6 +7418,12 @@ export class AgentSession {
 		}
 	}
 
+	#assertCompactionSession(expectedSessionId: string, compactionAbortController: AbortController): void {
+		if (compactionAbortController.signal.aborted || this.sessionManager.getSessionId() !== expectedSessionId) {
+			compactionAbortController.abort();
+			throw new CompactionCancelledError();
+		}
+	}
 	async #waitForReasoningMutations(): Promise<void> {
 		await this.#reasoningMutationTail;
 	}
@@ -7934,6 +7940,8 @@ export class AgentSession {
 		if (this.#compactionAbortController) {
 			throw new Error("Compaction already in progress");
 		}
+		const compactionSessionId = this.sessionManager.getSessionId();
+
 		this.#disconnectFromAgent();
 		await this.abort();
 		const compactionAbortController = new AbortController();
@@ -8037,10 +8045,7 @@ export class AgentSession {
 				}
 			}
 
-			if (compactionAbortController.signal.aborted) {
-				throw new CompactionCancelledError();
-			}
-
+			this.#assertCompactionSession(compactionSessionId, compactionAbortController);
 			const compactionEntryId = this.sessionManager.appendCompaction(
 				summary,
 				shortSummary,
@@ -8050,6 +8055,7 @@ export class AgentSession {
 				fromExtension,
 				preserveData,
 			);
+			this.#assertCompactionSession(compactionSessionId, compactionAbortController);
 			await this.#applyCompactionPostAppend(compactionEntryId, firstKeptEntryId, fromExtension);
 
 			const compactionResult: CompactionResult = {
@@ -11295,7 +11301,9 @@ export class AgentSession {
 	 * @returns true if switch completed, false if cancelled by hook
 	 */
 	async switchSession(sessionPath: string): Promise<boolean> {
+		this.abortCompaction();
 		await this.#waitForReasoningMutations();
+
 		const previousSessionFile = this.sessionManager.getSessionFile();
 		const switchingToDifferentSession = previousSessionFile
 			? path.resolve(previousSessionFile) !== path.resolve(sessionPath)
@@ -11312,6 +11320,7 @@ export class AgentSession {
 				return false;
 			}
 		}
+		await this.#waitForReasoningMutations();
 
 		this.#disconnectFromAgent();
 		await this.abort();
