@@ -751,7 +751,7 @@ pub struct SessionReady {
 }
 
 /// Current protocol version emitted in [`ServerHello`].
-pub const PROTOCOL_VERSION: u32 = 3;
+pub const PROTOCOL_VERSION: u32 = 4;
 
 /// Capability tokens for protocol negotiation.
 pub mod capabilities {
@@ -779,6 +779,8 @@ pub mod capabilities {
 	pub const ASK_CONTROLS_V1: &str = "ask_controls_v1";
 	/// Correlated, origin-bound `Selected!` acknowledgement requests.
 	pub const ASK_SELECTED_ACK_V1: &str = "ask_selected_ack_v1";
+	/// Optional button-based model-choice payloads on control results.
+	pub const MODEL_CHOICES_V1: &str = "model_choices_v1";
 }
 
 #[cfg(test)]
@@ -1049,6 +1051,12 @@ mod tests {
 		assert_eq!(v["type"], "hello");
 		assert_eq!(v["protocolVersion"], PROTOCOL_VERSION);
 		assert_eq!(v["capabilities"][0], "threaded");
+	}
+
+	#[test]
+	fn protocol_v4_advertises_model_choice_capability() {
+		assert_eq!(PROTOCOL_VERSION, 4);
+		assert_eq!(capabilities::MODEL_CHOICES_V1, "model_choices_v1");
 	}
 
 	#[test]

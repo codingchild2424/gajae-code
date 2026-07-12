@@ -21,7 +21,6 @@ import type {
 	Static,
 	TextContent,
 	TSchema,
-	UsageReport,
 } from "@gajae-code/ai";
 import type { OAuthCredentials, OAuthLoginCallbacks } from "@gajae-code/ai/utils/oauth/types";
 import type * as piCodingAgent from "@gajae-code/coding-agent";
@@ -877,6 +876,16 @@ export interface RegisteredCommand {
 // biome-ignore lint/suspicious/noConfusingVoidType: void allows bare return statements
 export type ExtensionHandler<E, R = undefined> = (event: E, ctx: ExtensionContext) => Promise<R | void> | R | void;
 
+export interface SafeUsageWindow {
+	kind: "5h" | "7d";
+	usedFraction?: number;
+	resetsAt?: number;
+}
+
+export interface SafeUsageSummary {
+	windows: SafeUsageWindow[];
+}
+
 /**
  * ExtensionAPI passed to extension factory functions.
  */
@@ -1064,6 +1073,9 @@ export interface ExtensionAPI {
 	/** Cycle the current model's available thinking levels. */
 	cycleThinkingLevel(): ThinkingLevel | undefined;
 
+	/** Cycle thinking through the serialized persistence-first control path. */
+	cycleThinkingLevelForControl(): Promise<ThinkingLevel | undefined>;
+
 	/** Set thinking level from a session or durable global control surface. */
 	setThinkingLevelForControl(level: ThinkingLevel, persist: boolean): Promise<void>;
 
@@ -1073,8 +1085,8 @@ export interface ExtensionAPI {
 	/** Set the model for this session only. Returns false when it is unavailable. */
 	setModelTemporaryForControl(model: Model, expectedSessionId?: string): Promise<boolean>;
 
-	/** Fetch provider usage through the session's canonical provider resolution. */
-	fetchUsageReportsForControl(): Promise<UsageReport[] | null>;
+	/** Fetch secret-safe normalized usage windows for the current provider. */
+	fetchUsageReportsForControl(): Promise<SafeUsageSummary | null>;
 
 	/** Report whether the current effort follows global config or a session override. */
 	getThinkingScopeForControl(): "session" | "global config";
@@ -1249,6 +1261,8 @@ export type SetModelHandler = (model: Model) => Promise<boolean>;
 
 export type CycleThinkingLevelHandler = () => ThinkingLevel | undefined;
 
+export type CycleThinkingLevelForControlHandler = () => Promise<ThinkingLevel | undefined>;
+
 export type SetThinkingLevelForControlHandler = (level: ThinkingLevel, persist: boolean) => Promise<void>;
 
 export type SetThinkingVisibilityForControlHandler = (
@@ -1258,7 +1272,7 @@ export type SetThinkingVisibilityForControlHandler = (
 
 export type SetModelTemporaryForControlHandler = (model: Model, expectedSessionId?: string) => Promise<boolean>;
 
-export type FetchUsageReportsForControlHandler = () => Promise<UsageReport[] | null>;
+export type FetchUsageReportsForControlHandler = () => Promise<SafeUsageSummary | null>;
 
 export type GetThinkingScopeForControlHandler = () => "session" | "global config";
 
@@ -1293,6 +1307,7 @@ export interface ExtensionActions {
 	getThinkingVisibility: GetThinkingVisibilityHandler;
 	setThinkingVisibility: SetThinkingVisibilityHandler;
 	cycleThinkingLevel: CycleThinkingLevelHandler;
+	cycleThinkingLevelForControl: CycleThinkingLevelForControlHandler;
 	setThinkingLevelForControl: SetThinkingLevelForControlHandler;
 	setThinkingVisibilityForControl: SetThinkingVisibilityForControlHandler;
 	setModelTemporaryForControl: SetModelTemporaryForControlHandler;

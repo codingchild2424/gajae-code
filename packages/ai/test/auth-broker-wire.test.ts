@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, test, vi } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
+import { logger } from "@gajae-code/utils";
 import {
 	AuthBrokerClient,
 	type AuthBrokerServerHandle,
@@ -12,6 +13,7 @@ import {
 	SqliteAuthCredentialStore,
 	startAuthBroker,
 } from "../src";
+import type { UsageLogger, UsageReport } from "../src/usage";
 import * as oauthUtils from "../src/utils/oauth";
 
 const ANTHROPIC_ENV = ["ANTHROPIC_API_KEY", "ANTHROPIC_OAUTH_TOKEN"] as const;
@@ -173,6 +175,94 @@ describe("auth-broker wire surface", () => {
 		expect(afterResult.snapshot.credentials).toHaveLength(0);
 
 		await expect(client.refreshCredential(id)).rejects.toThrow();
+	});
+
+	test("GET /v1/usage forwards exact provider filters and silences sensitive failures", async () => {
+		const provider = "provider-sentinel";
+		const account = "account-sentinel";
+		const email = "person-sentinel@example.test";
+		const baseUrl = "https://base-url-sentinel.example.test";
+		const error = `error-sentinel ${provider} ${account} ${email} ${baseUrl}`;
+		const entries: unknown[] = [];
+		const usageLogger: UsageLogger = {
+			debug: (...entry) => entries.push(entry),
+			warn: (...entry) => entries.push(entry),
+		};
+		const fetchedProviders: string[] = [];
+		store!.saveOAuth(provider, mintOAuthCredential("silent", Date.now() + 60_000));
+		const silentStorage = new AuthStorage(store!, {
+			usageLogger,
+			usageProviderResolver: candidate => ({
+				id: candidate,
+				async fetchUsage(params, context) {
+					fetchedProviders.push(params.provider);
+					context.logger?.debug("provider usage failed", { provider, account, email, baseUrl, error });
+					throw new Error(error);
+				},
+			}),
+		});
+		await silentStorage.reload();
+		const silentHandle = startAuthBroker({
+			storage: silentStorage,
+			bind: "127.0.0.1:0",
+			bearerTokens: [token],
+			disableRefresher: true,
+		});
+		const info = vi.spyOn(logger, "info");
+		const warn = vi.spyOn(logger, "warn");
+		try {
+			const response = await fetch(
+				`${silentHandle.url}/v1/usage?provider=${encodeURIComponent(provider)}&logMode=silent`,
+				{ headers: { Authorization: `Bearer ${token}` } },
+			);
+
+			expect(response.status).toBe(200);
+			expect(await response.json()).toEqual(expect.objectContaining({ reports: [] }));
+			expect(fetchedProviders).toEqual([provider]);
+			expect(entries).toEqual([]);
+			expect(info).not.toHaveBeenCalled();
+			expect(warn).not.toHaveBeenCalled();
+		} finally {
+			await silentHandle.close();
+			silentStorage.close();
+		}
+	});
+
+	test("GET /v1/usage rejects unknown, duplicate, and malformed filters", async () => {
+		const headers = { Authorization: `Bearer ${token}` };
+		for (const query of [
+			"provider=unknown-provider",
+			"provider=anthropic&provider=anthropic",
+			"provider=%20anthropic",
+			"logMode=verbose",
+			"logMode=silent&logMode=silent",
+			"unexpected=value",
+		]) {
+			const response = await fetch(`${handle!.url}/v1/usage?${query}`, { headers });
+			expect(response.status).toBe(400);
+			expect(await response.json()).toEqual({ error: "invalid usage query" });
+		}
+	});
+
+	test("GET /v1/usage retains unfiltered default behavior", async () => {
+		const reports: UsageReport[] = [
+			{
+				provider: "anthropic",
+				fetchedAt: Date.now(),
+				limits: [],
+				raw: { secret: "raw-sentinel" },
+			},
+		];
+		const usage = vi.spyOn(storage!, "fetchUsageReports").mockResolvedValue(reports);
+		const info = vi.spyOn(logger, "info");
+
+		const body = await new AuthBrokerClient({ url: handle!.url, token }).fetchUsage();
+
+		expect(usage).toHaveBeenCalledWith(
+			expect.objectContaining({ providers: undefined, logDetails: true, signal: expect.any(AbortSignal) }),
+		);
+		expect(body.reports).toEqual([{ provider: "anthropic", fetchedAt: reports[0]!.fetchedAt, limits: [] }]);
+		expect(info).toHaveBeenCalledWith("auth-broker usage served", expect.objectContaining({ reports: 1 }));
 	});
 
 	test("Unknown route returns 404", async () => {

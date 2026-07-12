@@ -2616,6 +2616,7 @@ export class AcpAgent implements Agent {
 				getThinkingVisibility: () => record.session.getThinkingVisibility(),
 				setThinkingVisibility: (visibility, persist) => record.session.setThinkingVisibility(visibility, persist),
 				cycleThinkingLevel: () => record.session.cycleThinkingLevel(),
+				cycleThinkingLevelForControl: () => record.session.cycleThinkingLevelForControl(),
 				setThinkingLevelForControl: (level, persist) => record.session.setThinkingLevelForControl(level, persist),
 				setThinkingVisibilityForControl: (visibility, persist) =>
 					record.session.setThinkingVisibilityForControl(visibility, persist),

@@ -905,6 +905,7 @@ async fn handle_conn(stream: TcpStream, state: Arc<ServerState>, cancel: Cancell
 			capabilities::SESSION_READY.into(),
 			capabilities::ASK_CONTROLS_V1.into(),
 			capabilities::ASK_SELECTED_ACK_V1.into(),
+			capabilities::MODEL_CHOICES_V1.into(),
 		],
 	});
 	if send_msg(&mut write, &hello).await.is_err() {
@@ -1843,6 +1844,7 @@ mod tests {
 			capabilities::SESSION_READY,
 			capabilities::ASK_CONTROLS_V1,
 			capabilities::ASK_SELECTED_ACK_V1,
+			capabilities::MODEL_CHOICES_V1,
 		]);
 
 		match next_server_msg(&mut ws).await {

@@ -186,6 +186,22 @@ export interface AuthCredentialSnapshot {
 	credentials: AuthCredentialSnapshotEntry[];
 }
 
+/** Narrow aggregate usage options forwarded to credential stores such as RemoteAuthCredentialStore. */
+export interface AggregateUsageFetchOptions {
+	/** Fetch only these exact provider ids; an empty list fetches no providers. */
+	providers?: readonly Provider[];
+	/** Caller's cancel signal; only rejects this caller, never a shared upstream fetch. */
+	signal?: AbortSignal;
+	/** Disable provider/account/error logging for secret-safe control surfaces. */
+	logDetails?: boolean;
+}
+
+/** Aggregate usage options supported by AuthStorage's local provider fan-out. */
+export interface AuthStorageUsageFetchOptions extends AggregateUsageFetchOptions {
+	/** Resolve a provider-specific base URL for local usage requests. */
+	baseUrlResolver?: (provider: Provider) => string | undefined;
+}
+
 // ─────────────────────────────────────────────────────────────────────────────
 // AuthCredentialStore interface
 // ─────────────────────────────────────────────────────────────────────────────
@@ -244,10 +260,8 @@ export interface AuthCredentialStore {
 	 * isn't rate-limited like a heavy residential client).
 	 *
 	 * Precedence: `AuthStorageOptions.fetchUsageReports` > this hook > local fan-out.
-	 *
-	 * `signal` propagates the agent's cancel down to the broker fetch.
 	 */
-	fetchUsageReports?(signal?: AbortSignal): Promise<UsageReport[] | null>;
+	fetchUsageReports?(options?: AggregateUsageFetchOptions): Promise<UsageReport[] | null>;
 	/**
 	 * Optional store-supplied per-credential usage report lookup. When present,
 	 * `AuthStorage` consults this before its own per-credential upstream fetch
@@ -392,7 +406,7 @@ export type AuthStorageOptions = {
 	 * Implementations may return null when no usage data is available; the
 	 * AuthStorage caller surfaces that to its own consumer unchanged.
 	 */
-	fetchUsageReports?: (signal?: AbortSignal) => Promise<UsageReport[] | null>;
+	fetchUsageReports?: (options?: AggregateUsageFetchOptions) => Promise<UsageReport[] | null>;
 };
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -1433,7 +1447,8 @@ export class AuthStorage {
 	#invalidateUsageCacheForProvider(provider: string): void {
 		this.#usageRequestInFlight.clear();
 		this.#usageReportsInFlight.clear();
-		this.#usageCache.deletePrefix?.(`report:${provider}:`);
+		this.#usageCache.deletePrefix?.(`report:default:${provider}:`);
+		this.#usageCache.deletePrefix?.(`report:silent:${provider}:`);
 	}
 
 	/**
@@ -1962,13 +1977,14 @@ export class AuthStorage {
 		return baseUrl?.trim().replace(/\/+$/, "") ?? "";
 	}
 
-	#buildUsageReportCacheKey(request: UsageRequestDescriptor): string {
+	#buildUsageReportCacheKey(request: UsageRequestDescriptor, logDetails: boolean = true): string {
 		const baseUrl = this.#normalizeUsageBaseUrl(request.baseUrl) || "default";
 		const identity = this.#buildUsageCacheIdentity(request.credential);
-		return `report:${request.provider}:${baseUrl}:${identity}`;
+		const mode = logDetails ? "default" : "silent";
+		return `report:${mode}:${request.provider}:${baseUrl}:${identity}`;
 	}
 
-	#buildUsageReportsCacheKey(requests: ReadonlyArray<UsageRequestDescriptor>): string {
+	#buildUsageReportsCacheKey(requests: ReadonlyArray<UsageRequestDescriptor>, logDetails: boolean = true): string {
 		const snapshot = requests
 			.map(
 				request =>
@@ -1976,7 +1992,15 @@ export class AuthStorage {
 			)
 			.sort()
 			.join("\n");
-		return `reports:${Bun.hash(snapshot).toString(16)}`;
+		const mode = logDetails ? "default" : "silent";
+		return `reports:${mode}:${Bun.hash(snapshot).toString(16)}`;
+	}
+
+	#buildUsageOverrideCacheKey(options?: AggregateUsageFetchOptions): string {
+		const providers = options?.providers;
+		const providerFilter = providers === undefined ? "*" : [...new Set(providers)].sort().join("\n");
+		const mode = options?.logDetails === false ? "silent" : "default";
+		return `override:${mode}:${Bun.hash(providerFilter).toString(16)}`;
 	}
 
 	#buildUsageRequest(provider: Provider, credential: UsageCredential, baseUrl?: string): UsageRequestDescriptor {
@@ -2142,7 +2166,7 @@ export class AuthStorage {
 		timeoutMs?: number,
 		logDetails: boolean = true,
 	): Promise<UsageReport | null> {
-		const cacheKey = this.#buildUsageReportCacheKey(request);
+		const cacheKey = this.#buildUsageReportCacheKey(request, logDetails);
 		const now = Date.now();
 		const cached = this.#usageCache.get<UsageReport | null>(cacheKey);
 		// Fresh cache hit: return whatever's there (success or null fallback).
@@ -2184,9 +2208,7 @@ export class AuthStorage {
 		return promise;
 	}
 
-	#collectUsageRequests(options?: {
-		baseUrlResolver?: (provider: Provider) => string | undefined;
-	}): UsageRequestDescriptor[] {
+	#collectUsageRequests(options?: AuthStorageUsageFetchOptions): UsageRequestDescriptor[] {
 		const resolver = this.#usageProviderResolver;
 		if (!resolver) return [];
 
@@ -2195,9 +2217,11 @@ export class AuthStorage {
 			...this.#data.keys(),
 			...DEFAULT_USAGE_PROVIDERS.map(provider => provider.id),
 		]);
+		const providerFilter = options?.providers === undefined ? undefined : new Set(options.providers);
 
 		for (const providerId of providers) {
 			const provider = providerId as Provider;
+			if (providerFilter && !providerFilter.has(provider)) continue;
 			const providerImpl = resolver(provider);
 			if (!providerImpl) continue;
 			const baseUrl = options?.baseUrlResolver?.(provider);
@@ -2310,7 +2334,7 @@ export class AuthStorage {
 		};
 	}
 
-	#dedupeUsageReports(reports: UsageReport[]): UsageReport[] {
+	#dedupeUsageReports(reports: UsageReport[], logDetails: boolean = true): UsageReport[] {
 		const groups: UsageReport[][] = [];
 		const idToGroup = new Map<string, number>();
 
@@ -2335,7 +2359,7 @@ export class AuthStorage {
 		}
 
 		const deduped = groups.map(group => this.#mergeUsageReportGroup(group));
-		if (deduped.length !== reports.length) {
+		if (logDetails && deduped.length !== reports.length) {
 			this.#usageLogger?.debug("Usage reports deduped", {
 				before: reports.length,
 				after: deduped.length,
@@ -2393,32 +2417,31 @@ export class AuthStorage {
 		);
 	}
 
-	async fetchUsageReports(options?: {
-		baseUrlResolver?: (provider: Provider) => string | undefined;
-		/** Caller's cancel signal; only rejects this caller, never the shared upstream fetch. */
-		signal?: AbortSignal;
-		/** Disable provider/account/error logging for secret-safe control surfaces. */
-		logDetails?: boolean;
-	}): Promise<UsageReport[] | null> {
+	hasUsageProvider(provider: Provider): boolean {
+		return this.#usageProviderResolver?.(provider) !== undefined;
+	}
+
+	async fetchUsageReports(options?: AuthStorageUsageFetchOptions): Promise<UsageReport[] | null> {
 		// Caller override > store-level hook > local per-credential fan-out.
 		// `RemoteAuthCredentialStore` implements the store hook so a gateway
 		// backed by a broker automatically routes usage to the broker without
 		// needing the caller to wire it explicitly.
 		const override = this.#fetchUsageReportsOverride ?? this.#store.fetchUsageReports?.bind(this.#store);
 		if (override) {
-			// Reuse the in-flight map so concurrent callers (widget poll + format
-			// dispatch + credential selection) coalesce into one upstream call.
-			// Each caller's `signal` only cancels THAT caller's await; the
-			// shared upstream fetch runs to completion so peers aren't punished.
-			const OVERRIDE_KEY = "__override__";
-			let shared = this.#usageReportsInFlight.get(OVERRIDE_KEY);
+			// Do not forward the first caller's signal into a shared fetch. Silent,
+			// default, and provider-filtered reads have independent identities so a
+			// control read cannot inherit another caller's logging behavior or data.
+			const overrideOptions: AggregateUsageFetchOptions = {
+				providers: options?.providers,
+				logDetails: options?.logDetails,
+			};
+			const cacheKey = this.#buildUsageOverrideCacheKey(overrideOptions);
+			let shared = this.#usageReportsInFlight.get(cacheKey);
 			if (!shared) {
-				// Don't forward the caller signal into the shared fetch — first caller's
-				// abort would otherwise cancel the upstream for every peer.
-				shared = override().finally(() => {
-					this.#usageReportsInFlight.delete(OVERRIDE_KEY);
+				shared = override(overrideOptions).finally(() => {
+					this.#usageReportsInFlight.delete(cacheKey);
 				});
-				this.#usageReportsInFlight.set(OVERRIDE_KEY, shared);
+				this.#usageReportsInFlight.set(cacheKey, shared);
 			}
 			return raceUsageWithSignal(shared, options?.signal);
 		}
@@ -2438,7 +2461,7 @@ export class AuthStorage {
 		// a single decorrelation snapshot for 30s, defeating the jitter (some
 		// accounts can be missing from one fetch and present in the next; the
 		// aggregate cache freezes whichever set landed first).
-		const cacheKey = this.#buildUsageReportsCacheKey(requests);
+		const cacheKey = this.#buildUsageReportsCacheKey(requests, options?.logDetails !== false);
 
 		const inFlight = this.#usageReportsInFlight.get(cacheKey);
 		if (inFlight) return inFlight;
@@ -2462,7 +2485,7 @@ export class AuthStorage {
 				),
 			);
 			const reports = results.filter((report): report is UsageReport => report !== null);
-			const deduped = this.#dedupeUsageReports(reports);
+			const deduped = this.#dedupeUsageReports(reports, options?.logDetails !== false);
 			// no outer cache write — see comment above.
 			const resolved = deduped;
 			if (options?.logDetails !== false) {

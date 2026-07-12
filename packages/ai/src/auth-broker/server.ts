@@ -11,6 +11,7 @@
  */
 import { logger } from "@gajae-code/utils";
 import type { AuthStorage } from "../auth-storage";
+import type { Provider } from "../types";
 import { parseBind } from "../utils/parse-bind";
 import { AuthBrokerRefresher, type AuthBrokerRefresherSchedule } from "./refresher";
 import type {
@@ -149,6 +150,31 @@ function parseWaitMs(url: URL): number {
 	const parsed = Number(raw);
 	if (!Number.isFinite(parsed)) return 0;
 	return Math.max(0, Math.min(MAX_SNAPSHOT_WAIT_MS, Math.trunc(parsed)));
+}
+
+function parseUsageQuery(
+	url: URL,
+	storage: AuthStorage,
+): { ok: true; providers?: readonly Provider[]; silent: boolean } | { ok: false } {
+	for (const key of url.searchParams.keys()) {
+		if (key !== "provider" && key !== "logMode") return { ok: false };
+	}
+	const logModes = url.searchParams.getAll("logMode");
+	if (logModes.length > 1 || (logModes.length === 1 && logModes[0] !== "silent")) return { ok: false };
+	const rawProviders = url.searchParams.getAll("provider");
+	if (rawProviders.some(provider => !provider || provider.trim() !== provider)) return { ok: false };
+	if (new Set(rawProviders).size !== rawProviders.length) return { ok: false };
+	const providers: Provider[] = [];
+	for (const rawProvider of rawProviders) {
+		const provider = rawProvider as Provider;
+		if (!storage.hasUsageProvider(provider)) return { ok: false };
+		providers.push(provider);
+	}
+	return {
+		ok: true,
+		providers: providers.length > 0 ? providers : undefined,
+		silent: logModes[0] === "silent",
+	};
 }
 
 function delayResult(ms: number): { promise: Promise<"timeout">; cancel: () => void } {
@@ -538,20 +564,30 @@ export function startAuthBroker(opts: AuthBrokerServerOptions): AuthBrokerServer
 					return serveSnapshot(req, url, opts.storage, generationGate, refresher, peer);
 				}
 				if (req.method === "GET" && pathname === "/v1/usage") {
+					const usageQuery = parseUsageQuery(url, opts.storage);
+					if (!usageQuery.ok) return json(400, { error: "invalid usage query" });
 					try {
 						// AuthStorage caches usage reports internally with a 5-minute per-credential
 						// TTL (USAGE_REPORT_TTL_MS) so back-to-back widget polls re-use the
 						// last fetch instead of hitting provider endpoints repeatedly.
 						// `req.signal` propagates HTTP-client disconnects all the way to the
 						// per-caller cancel without touching the shared upstream fetch.
-						const reports = (await opts.storage.fetchUsageReports?.({ signal: req.signal })) ?? [];
+						const reports =
+							(await opts.storage.fetchUsageReports?.({
+								providers: usageQuery.providers,
+								signal: req.signal,
+								logDetails: !usageQuery.silent,
+							})) ?? [];
 						// Drop the `raw` field — it's the provider-specific upstream body,
 						// large and unstable. Everything UI-relevant lives in `limits` and
 						// `metadata`.
 						const trimmed = reports.map(({ raw: _raw, ...rest }) => rest);
-						logger.info("auth-broker usage served", { peer, reports: trimmed.length });
+						if (!usageQuery.silent) {
+							logger.info("auth-broker usage served", { peer, reports: trimmed.length });
+						}
 						return json(200, { generatedAt: Date.now(), reports: trimmed });
 					} catch (error) {
+						if (usageQuery.silent) return json(502, { error: "usage unavailable" });
 						const message = error instanceof Error ? error.message : String(error);
 						logger.warn("auth-broker usage fetch failed", { peer, error: message });
 						return json(502, { error: message });

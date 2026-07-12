@@ -131,6 +131,7 @@ export class ExtensionUiController {
 			getThinkingVisibility: () => this.ctx.session.getThinkingVisibility(),
 			setThinkingVisibility: (visibility, persist) => this.ctx.session.setThinkingVisibility(visibility, persist),
 			cycleThinkingLevel: () => this.ctx.session.cycleThinkingLevel(),
+			cycleThinkingLevelForControl: () => this.ctx.session.cycleThinkingLevelForControl(),
 			setThinkingLevelForControl: (level, persist) => this.ctx.session.setThinkingLevelForControl(level, persist),
 			setThinkingVisibilityForControl: (visibility, persist) =>
 				this.ctx.session.setThinkingVisibilityForControl(visibility, persist),
@@ -390,6 +391,7 @@ export class ExtensionUiController {
 			getThinkingVisibility: () => this.ctx.session.getThinkingVisibility(),
 			setThinkingVisibility: (visibility, persist) => this.ctx.session.setThinkingVisibility(visibility, persist),
 			cycleThinkingLevel: () => this.ctx.session.cycleThinkingLevel(),
+			cycleThinkingLevelForControl: () => this.ctx.session.cycleThinkingLevelForControl(),
 			setThinkingLevelForControl: (level, persist) => this.ctx.session.setThinkingLevelForControl(level, persist),
 			setThinkingVisibilityForControl: (visibility, persist) =>
 				this.ctx.session.setThinkingVisibilityForControl(visibility, persist),

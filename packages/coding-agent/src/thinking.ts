@@ -47,6 +47,20 @@ export function resolveThinkingLevelForModel(
 	return clampThinkingLevelForModel(model, level);
 }
 
+/**
+ * Resolves raw requested reasoning intent without collapsing `inherit` into an effective value.
+ */
+export function resolveRequestedThinkingLevelForModel(
+	model: Model | undefined,
+	requested: string | undefined,
+	inherited: ThinkingLevel | undefined,
+): ResolvedThinkingLevel | undefined {
+	return resolveThinkingLevelForModel(
+		model,
+		requested === ThinkingLevel.Inherit ? inherited : parseThinkingLevel(requested),
+	);
+}
+
 export function clampExplicitThinkingLevelForModel(
 	model: Model | undefined,
 	level: ThinkingLevel | undefined,

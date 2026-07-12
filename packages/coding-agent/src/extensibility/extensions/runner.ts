@@ -252,6 +252,7 @@ export class ExtensionRunner {
 		this.runtime.getThinkingVisibility = actions.getThinkingVisibility;
 		this.runtime.setThinkingVisibility = actions.setThinkingVisibility;
 		this.runtime.cycleThinkingLevel = actions.cycleThinkingLevel;
+		this.runtime.cycleThinkingLevelForControl = actions.cycleThinkingLevelForControl;
 		this.runtime.setThinkingLevelForControl = actions.setThinkingLevelForControl;
 		this.runtime.setThinkingVisibilityForControl = actions.setThinkingVisibilityForControl;
 		this.runtime.setModelTemporaryForControl = actions.setModelTemporaryForControl;

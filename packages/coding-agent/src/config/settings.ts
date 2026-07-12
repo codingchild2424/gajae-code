@@ -11,6 +11,7 @@
  *   const isolated = Settings.isolated({ "compaction.enabled": false });
  */
 
+import * as crypto from "node:crypto";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -55,11 +56,33 @@ export interface RawSettings {
 	[key: string]: unknown;
 }
 
-type SettingsPatch = {
-	readonly path: string;
-	readonly value: unknown;
-	readonly generation: number;
-};
+type SettingsPatch =
+	| {
+			readonly path: SettingPath;
+			readonly kind: "set";
+			readonly value: unknown;
+			readonly generation: number;
+	  }
+	| {
+			readonly path: SettingPath;
+			readonly kind: "delete";
+			readonly generation: number;
+	  };
+
+export type SettingsAtomicOutcome =
+	| {
+			kind: "committed";
+			generation: number;
+			current: boolean;
+			rawGlobalPresent: boolean;
+			rawGlobalValue?: unknown;
+	  }
+	| { kind: "not_committed"; generation: number }
+	| { kind: "durability_uncertain"; generation: number };
+
+export type RawGlobalMutation = { kind: "set"; value: unknown } | { kind: "delete" };
+
+type AtomicSettingsWriteOutcome = "committed" | "not_committed" | "durability_uncertain";
 
 export interface SettingsOptions {
 	/** Current working directory for project settings discovery */
@@ -104,6 +127,33 @@ function setByPath(obj: RawSettings, segments: string[], value: unknown): void {
 		current = current[segment] as RawSettings;
 	}
 	current[segments[segments.length - 1]] = value;
+}
+
+function hasByPath(obj: RawSettings, segments: string[]): boolean {
+	let current: unknown = obj;
+	for (const segment of segments) {
+		if (current === null || current === undefined || typeof current !== "object") return false;
+		if (!Object.hasOwn(current, segment)) return false;
+		current = (current as RawSettings)[segment];
+	}
+	return true;
+}
+
+function deleteByPath(obj: RawSettings, segments: string[]): void {
+	const deleteAt = (current: RawSettings, index: number): boolean => {
+		const segment = segments[index];
+		if (!Object.hasOwn(current, segment)) return Object.keys(current).length === 0;
+		if (index === segments.length - 1) {
+			delete current[segment];
+		} else {
+			const child = current[segment];
+			if (child && typeof child === "object" && !Array.isArray(child)) {
+				if (deleteAt(child as RawSettings, index + 1)) delete current[segment];
+			}
+		}
+		return Object.keys(current).length === 0;
+	};
+	deleteAt(obj, 0);
 }
 
 const PATH_SCOPED_ARRAY_SETTINGS = new Set<SettingPath>(["enabledModels", "disabledProviders"]);
@@ -214,8 +264,9 @@ export class Settings {
 	#merged: RawSettings = {};
 
 	/** Latest dirty patch for each path, owned by its generation. */
-	#modified = new Map<string, SettingsPatch>();
+	#modified = new Map<SettingPath, SettingsPatch>();
 	#nextGeneration = 0;
+	#pathGeneration = new Map<SettingPath, number>();
 
 	/** Pending save (debounced) */
 	#saveTimer?: NodeJS.Timeout;
@@ -328,12 +379,16 @@ export class Settings {
 	 */
 	set<P extends SettingPath>(path: P, value: SettingValue<P>): void {
 		const prev = this.get(path);
+		const nextValue = structuredClone(value);
+		const generation = ++this.#nextGeneration;
 		const patch: SettingsPatch = {
 			path,
-			value: structuredClone(value),
-			generation: ++this.#nextGeneration,
+			kind: "set",
+			value: nextValue,
+			generation,
 		};
-		setByPath(this.#global, path.split("."), structuredClone(patch.value));
+		this.#pathGeneration.set(path, generation);
+		setByPath(this.#global, path.split("."), structuredClone(nextValue));
 		this.#modified.set(path, patch);
 		this.#rebuildMerged();
 		this.#queueSave();
@@ -343,6 +398,31 @@ export class Settings {
 		if (hook) {
 			hook(value, prev);
 		}
+	}
+
+	isRawGlobalGenerationCurrent(path: SettingPath, generation: number): boolean {
+		return this.#pathGeneration.get(path) === generation;
+	}
+
+	/**
+	 * Atomically replace or remove one raw user-global setting. Project and runtime
+	 * overrides are intentionally excluded from both the generation fence and the
+	 * persisted value.
+	 */
+	mutateRawGlobalAtomic(path: SettingPath, mutation: RawGlobalMutation): Promise<SettingsAtomicOutcome> {
+		const generation = ++this.#nextGeneration;
+		this.#pathGeneration.set(path, generation);
+		if (this.#saveTimer) {
+			clearTimeout(this.#saveTimer);
+			this.#saveTimer = undefined;
+		}
+
+		const transaction = this.#saveTail.then(() => this.#runRawGlobalMutation(path, mutation, generation));
+		this.#saveTail = transaction.then(
+			() => undefined,
+			() => undefined,
+		);
+		return transaction;
 	}
 
 	/**
@@ -639,6 +719,21 @@ export class Settings {
 		}
 	}
 
+	async #loadYamlStrict(filePath: string): Promise<RawSettings> {
+		let content: string;
+		try {
+			content = await Bun.file(filePath).text();
+		} catch (error) {
+			if (isEnoent(error)) return {};
+			throw error;
+		}
+		const parsed = YAML.parse(content);
+		if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+			throw new Error("Settings: invalid YAML root");
+		}
+		return this.#migrateRawSettings(parsed as RawSettings);
+	}
+
 	async #loadProjectSettings(): Promise<RawSettings> {
 		try {
 			const result = await loadCapability(settingsCapability.id, { cwd: this.#cwd });
@@ -877,28 +972,181 @@ export class Settings {
 		}, 100);
 	}
 
+	#isPatchCurrent(patch: SettingsPatch): boolean {
+		return this.#modified.get(patch.path)?.generation === patch.generation;
+	}
+
+	#patchesAtOrBefore(generation: number): SettingsPatch[] {
+		return [...this.#modified.values()]
+			.filter(patch => patch.generation <= generation && this.#isPatchCurrent(patch))
+			.sort((left, right) => left.generation - right.generation);
+	}
+
+	#applyPatch(target: RawSettings, patch: SettingsPatch): void {
+		if (patch.kind === "set") {
+			setByPath(target, patch.path.split("."), structuredClone(patch.value));
+		} else {
+			deleteByPath(target, patch.path.split("."));
+		}
+	}
+
+	#applyPatches(target: RawSettings, patches: SettingsPatch[]): void {
+		for (const patch of patches) this.#applyPatch(target, patch);
+	}
+
+	#overlayRemainingPatches(target: RawSettings): void {
+		this.#applyPatches(
+			target,
+			[...this.#modified.values()]
+				.filter(patch => this.#isPatchCurrent(patch))
+				.sort((left, right) => left.generation - right.generation),
+		);
+	}
+
+	#removeExactPatches(patches: SettingsPatch[]): void {
+		for (const patch of patches) {
+			if (this.#isPatchCurrent(patch)) this.#modified.delete(patch.path);
+		}
+	}
+
+	#applyRawGlobalMutation(target: RawSettings, path: SettingPath, mutation: RawGlobalMutation): void {
+		if (mutation.kind === "set") {
+			setByPath(target, path.split("."), structuredClone(mutation.value));
+		} else {
+			deleteByPath(target, path.split("."));
+		}
+	}
+
+	#committedAtomicOutcome(path: SettingPath, generation: number): SettingsAtomicOutcome {
+		const rawGlobalPresent = hasByPath(this.#global, path.split("."));
+		const rawGlobalValue = rawGlobalPresent ? structuredClone(getByPath(this.#global, path.split("."))) : undefined;
+		return rawGlobalPresent
+			? {
+					kind: "committed",
+					generation,
+					current: this.isRawGlobalGenerationCurrent(path, generation),
+					rawGlobalPresent,
+					rawGlobalValue,
+				}
+			: {
+					kind: "committed",
+					generation,
+					current: this.isRawGlobalGenerationCurrent(path, generation),
+					rawGlobalPresent,
+				};
+	}
+
+	async #refreshGlobalFromDiskAndPatches(configPath: string): Promise<void> {
+		let current: RawSettings;
+		try {
+			current = await this.#loadYamlStrict(configPath);
+		} catch {
+			current = structuredClone(this.#global);
+		}
+		this.#global = current;
+		this.#overlayRemainingPatches(this.#global);
+		this.#rebuildMerged();
+	}
+
+	async #writeYamlAtomically(configPath: string, current: RawSettings): Promise<AtomicSettingsWriteOutcome> {
+		const tempPath = `${configPath}.${process.pid}.${crypto.randomUUID()}.tmp`;
+		let replacementStarted = false;
+		try {
+			const file = await fs.promises.open(tempPath, "wx", 0o600);
+			try {
+				await file.writeFile(YAML.stringify(current, null, 2));
+				await file.sync();
+			} finally {
+				await file.close();
+			}
+			replacementStarted = true;
+			await fs.promises.rename(tempPath, configPath);
+			const directory = await fs.promises.open(path.dirname(configPath), "r");
+			try {
+				await directory.sync();
+			} finally {
+				await directory.close();
+			}
+			return "committed";
+		} catch {
+			await fs.promises.rm(tempPath, { force: true }).catch(() => undefined);
+			return replacementStarted ? "durability_uncertain" : "not_committed";
+		}
+	}
+
+	async #runRawGlobalMutation(
+		path: SettingPath,
+		mutation: RawGlobalMutation,
+		generation: number,
+	): Promise<SettingsAtomicOutcome> {
+		const earlierPatches = this.#patchesAtOrBefore(generation - 1);
+		if (!this.#persist || !this.#configPath) {
+			const current = structuredClone(this.#global);
+			this.#applyRawGlobalMutation(current, path, mutation);
+			this.#removeExactPatches(earlierPatches);
+			this.#global = current;
+			this.#overlayRemainingPatches(this.#global);
+			this.#rebuildMerged();
+			return this.#committedAtomicOutcome(path, generation);
+		}
+
+		const configPath = this.#configPath;
+		return withFileLock(configPath, async () => {
+			let current: RawSettings;
+			let activeEarlierPatches: SettingsPatch[] = [];
+			try {
+				current = await this.#loadYamlStrict(configPath);
+				activeEarlierPatches = earlierPatches.filter(patch => this.#isPatchCurrent(patch));
+				this.#applyPatches(
+					current,
+					activeEarlierPatches.filter(patch => patch.path !== path),
+				);
+				this.#applyRawGlobalMutation(current, path, mutation);
+			} catch {
+				await this.#refreshGlobalFromDiskAndPatches(configPath);
+				if (this.#modified.size > 0) this.#queueSave();
+				return { kind: "not_committed", generation };
+			}
+
+			const writeOutcome = await this.#writeYamlAtomically(configPath, current);
+			if (writeOutcome === "not_committed") {
+				await this.#refreshGlobalFromDiskAndPatches(configPath);
+				if (this.#modified.size > 0) this.#queueSave();
+				return { kind: "not_committed", generation };
+			}
+			if (writeOutcome === "durability_uncertain") {
+				this.#removeExactPatches(activeEarlierPatches.filter(patch => patch.path === path));
+				await this.#refreshGlobalFromDiskAndPatches(configPath);
+				if (this.#modified.size > 0) this.#queueSave();
+				return { kind: "durability_uncertain", generation };
+			}
+
+			this.#removeExactPatches(activeEarlierPatches);
+			this.#global = current;
+			this.#overlayRemainingPatches(this.#global);
+			this.#rebuildMerged();
+			if (this.#modified.size > 0) this.#queueSave();
+			return this.#committedAtomicOutcome(path, generation);
+		});
+	}
+
 	async #saveNow(options: { throwOnError?: boolean } = {}): Promise<void> {
 		if (!this.#persist || !this.#configPath || this.#modified.size === 0) return;
 
 		const configPath = this.#configPath;
-		const patches = [...this.#modified.values()];
-
+		const saveFence = this.#nextGeneration;
 		const save = this.#saveTail.then(() =>
 			withFileLock(configPath, async () => {
+				const capturedPatches = this.#patchesAtOrBefore(saveFence);
+				if (capturedPatches.length === 0) return;
 				const current = await this.#loadYaml(configPath);
-				for (const patch of patches) {
-					setByPath(current, patch.path.split("."), patch.value);
-				}
+				const livePatches = capturedPatches.filter(patch => this.#isPatchCurrent(patch));
+				if (livePatches.length === 0) return;
+				this.#applyPatches(current, livePatches);
 				await Bun.write(configPath, YAML.stringify(current, null, 2));
-				for (const patch of patches) {
-					if (this.#modified.get(patch.path)?.generation === patch.generation) {
-						this.#modified.delete(patch.path);
-					}
-				}
+				this.#removeExactPatches(livePatches);
 				this.#global = current;
-				for (const patch of this.#modified.values()) {
-					setByPath(this.#global, patch.path.split("."), structuredClone(patch.value));
-				}
+				this.#overlayRemainingPatches(this.#global);
 			}),
 		);
 		this.#saveTail = save.then(
@@ -910,18 +1158,11 @@ export class Settings {
 			await save;
 		} catch (error) {
 			logger.warn("Settings: save failed", { error: String(error) });
-			for (const patch of patches) {
-				const currentPatch = this.#modified.get(patch.path);
-				if (currentPatch?.generation === patch.generation) {
-					this.#modified.set(patch.path, patch);
-				}
-			}
 			if (options.throwOnError) {
 				this.#rebuildMerged();
 				throw error;
 			}
 		}
-
 		this.#rebuildMerged();
 	}
 

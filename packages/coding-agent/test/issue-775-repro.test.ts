@@ -1,7 +1,7 @@
-import { afterEach, beforeEach, describe, expect, it } from "bun:test";
+import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import * as path from "node:path";
 import { Agent, ThinkingLevel } from "@gajae-code/agent-core";
-import { Effort, getBundledModel, type Model } from "@gajae-code/ai";
+import { Effort, getBundledModel, type Model, type UsageReport } from "@gajae-code/ai";
 import { ModelRegistry } from "@gajae-code/coding-agent/config/model-registry";
 import { Settings } from "@gajae-code/coding-agent/config/settings";
 import { getDefault } from "@gajae-code/coding-agent/config/settings-schema";
@@ -41,6 +41,12 @@ describe("issue #775: per-model defaultLevel", () => {
 		return model;
 	}
 
+	function getCodex() {
+		const model = getBundledModel("openai-codex", "gpt-5.5");
+		if (!model) throw new Error("expected gpt-5.5");
+		return model;
+	}
+
 	async function createSession(initialModel: Model, settings: Settings) {
 		const agent = new Agent({
 			initialState: {
@@ -64,7 +70,7 @@ describe("issue #775: per-model defaultLevel", () => {
 		});
 	}
 
-	it("setModel adopts model.thinking.defaultLevel when present", async () => {
+	it("setModel keeps an explicit configured default ahead of model metadata", async () => {
 		const sonnet = getSonnet();
 		const opus = getOpus();
 		const opusWithDefault: Model = {
@@ -83,10 +89,10 @@ describe("issue #775: per-model defaultLevel", () => {
 
 		await session.setModel(opusWithDefault);
 
-		expect(session.thinkingLevel).toBe(Effort.XHigh);
+		expect(session.thinkingLevel).toBe(Effort.Medium);
 	});
 
-	it("setModel preserves current level when model has no defaultLevel", async () => {
+	it("setModel re-resolves inherited effort from configured defaults", async () => {
 		const sonnet = getSonnet();
 		const opus = getOpus();
 
@@ -96,7 +102,7 @@ describe("issue #775: per-model defaultLevel", () => {
 
 		await session.setModel(opus);
 
-		expect(session.thinkingLevel).toBe(Effort.Low);
+		expect(session.thinkingLevel).toBe(Effort.Medium);
 	});
 
 	it("persists a default thinking level even when the effective level is unchanged", async () => {
@@ -139,6 +145,137 @@ describe("issue #775: per-model defaultLevel", () => {
 		expect(session.model?.id).toBe(sonnet.id);
 	});
 
+	it("projects only canonical secret-safe usage windows for the active provider", async () => {
+		const sonnet = getSonnet();
+		await createSession(sonnet, Settings.isolated());
+		const secret = "credential-sentinel@example.invalid";
+		const reports: UsageReport[] = [
+			{
+				provider: "anthropic",
+				fetchedAt: 2,
+				metadata: { email: secret, accountId: secret },
+				raw: { accessToken: secret },
+				limits: [
+					{
+						id: "anthropic:5h",
+						label: secret,
+						scope: { provider: "anthropic", accountId: secret, windowId: "5h" },
+						window: { id: "5h", label: secret, resetsAt: 200 },
+						amount: { unit: "percent", usedFraction: 2 },
+					},
+					{
+						id: "anthropic:7d",
+						label: secret,
+						scope: { provider: "anthropic", accountId: secret, windowId: "7d" },
+						window: { id: "7d", label: secret, resetsAt: 300 },
+						amount: { unit: "percent", usedFraction: 0.25 },
+					},
+					{
+						id: "generic:5h",
+						label: secret,
+						scope: { provider: "anthropic", accountId: secret, windowId: "5h" },
+						window: { id: "5h", label: secret, resetsAt: 1 },
+						amount: { unit: "percent", usedFraction: 0.99 },
+					},
+				],
+			},
+		];
+		const authStorage = authStorages.at(-1)!;
+		const fetchUsageReports = vi.spyOn(authStorage, "fetchUsageReports").mockResolvedValue(reports);
+
+		const summary = await session.fetchUsageReportsForControl();
+
+		expect(fetchUsageReports.mock.calls[0]?.[0]).toMatchObject({ providers: ["anthropic"], logDetails: false });
+		expect(summary).toEqual({
+			windows: [
+				{ kind: "5h", usedFraction: 1, resetsAt: 200 },
+				{ kind: "7d", usedFraction: 0.25, resetsAt: 300 },
+			],
+		});
+		expect(JSON.stringify(summary)).not.toContain(secret);
+	});
+
+	it("accepts only canonical Codex primary and secondary windows", async () => {
+		await createSession(getCodex(), Settings.isolated());
+		const reports: UsageReport[] = [
+			{
+				provider: "openai-codex",
+				fetchedAt: 1,
+				limits: [
+					{
+						id: "openai-codex:primary",
+						label: "Primary",
+						scope: { provider: "openai-codex" },
+						window: { id: "primary", label: "Primary", durationMs: 18_100_000, resetsAt: 10 },
+						amount: { unit: "percent", usedFraction: -0.5 },
+					},
+					{
+						id: "openai-codex:secondary",
+						label: "Secondary",
+						scope: { provider: "openai-codex" },
+						window: { id: "7d", label: "Weekly", durationMs: 604_800_000, resetsAt: 20 },
+						amount: { unit: "percent", usedFraction: 0.75 },
+					},
+					{
+						id: "openai-codex:primary",
+						label: "Contradictory",
+						scope: { provider: "openai-codex" },
+						window: { id: "5h", label: "Contradictory", durationMs: 604_800_000, resetsAt: 1 },
+						amount: { unit: "percent", usedFraction: 1 },
+					},
+					{
+						id: "openai-codex:primary",
+						label: "One hour",
+						scope: { provider: "openai-codex" },
+						window: { id: "5h", label: "One hour", durationMs: 3_600_000, resetsAt: 1 },
+						amount: { unit: "percent", usedFraction: 1 },
+					},
+					{
+						id: "openai-codex:secondary",
+						label: "Unknown duration",
+						scope: { provider: "openai-codex" },
+						window: { id: "7d", label: "Unknown duration", durationMs: 86_400_000, resetsAt: 1 },
+						amount: { unit: "percent", usedFraction: 1 },
+					},
+					{
+						id: "openai-codex:primary",
+						label: "Primary claiming weekly",
+						scope: { provider: "openai-codex" },
+						window: { id: "primary", label: "Primary claiming weekly", durationMs: 604_800_000, resetsAt: 1 },
+						amount: { unit: "percent", usedFraction: 1 },
+					},
+					{
+						id: "openai-codex:secondary",
+						label: "Secondary claiming five hour",
+						scope: { provider: "openai-codex" },
+						window: {
+							id: "secondary",
+							label: "Secondary claiming five hour",
+							durationMs: 18_000_000,
+							resetsAt: 1,
+						},
+						amount: { unit: "percent", usedFraction: 1 },
+					},
+					{
+						id: "openai-codex:extra:primary",
+						label: "Extra",
+						scope: { provider: "openai-codex" },
+						window: { id: "5h", label: "Extra", durationMs: 18_000_000, resetsAt: 1 },
+						amount: { unit: "percent", usedFraction: 1 },
+					},
+				],
+			},
+		];
+		vi.spyOn(authStorages.at(-1)!, "fetchUsageReports").mockResolvedValue(reports);
+
+		expect(await session.fetchUsageReportsForControl()).toEqual({
+			windows: [
+				{ kind: "5h", usedFraction: 0, resetsAt: 10 },
+				{ kind: "7d", usedFraction: 0.75, resetsAt: 20 },
+			],
+		});
+	});
+
 	it("records unchanged session overrides and durable inherit intent", async () => {
 		const sonnet = getSonnet();
 		const settings = Settings.isolated({ defaultThinkingLevel: Effort.Low });
@@ -151,7 +288,7 @@ describe("issue #775: per-model defaultLevel", () => {
 
 		await session.setThinkingLevelForControl(ThinkingLevel.Inherit, false);
 		expect(session.getThinkingScopeForControl()).toBe("global config");
-		expect(session.sessionManager.buildSessionContext().thinkingLevel).toBe(ThinkingLevel.Inherit);
+		expect(session.sessionManager.buildSessionContext().requestedThinkingLevel).toBe(ThinkingLevel.Inherit);
 		expect(session.thinkingLevel).toBe(Effort.Low);
 	});
 
@@ -162,14 +299,14 @@ describe("issue #775: per-model defaultLevel", () => {
 
 		await session.setThinkingLevelForControl(Effort.High, true);
 		expect(settings.getGlobal("defaultThinkingLevel")).toBe(Effort.High);
-		expect(session.thinkingLevel).toBe(Effort.High);
+		expect(session.thinkingLevel).toBe(Effort.Low);
 		expect(session.getThinkingScopeForControl()).toBe("global config");
-		expect(session.sessionManager.buildSessionContext().thinkingLevel).toBe(ThinkingLevel.Inherit);
+		expect(session.sessionManager.buildSessionContext().requestedThinkingLevel).toBeUndefined();
 
 		await session.setThinkingLevelForControl(ThinkingLevel.Inherit, true);
-		expect(settings.getGlobal("defaultThinkingLevel")).toBe(getDefault("defaultThinkingLevel"));
+		expect(settings.getGlobal("defaultThinkingLevel")).toBeUndefined();
 		expect(session.thinkingLevel).toBe(settings.get("defaultThinkingLevel"));
 		expect(session.getThinkingScopeForControl()).toBe("global config");
-		expect(session.sessionManager.buildSessionContext().thinkingLevel).toBe(ThinkingLevel.Inherit);
+		expect(session.sessionManager.buildSessionContext().requestedThinkingLevel).toBeUndefined();
 	});
 });

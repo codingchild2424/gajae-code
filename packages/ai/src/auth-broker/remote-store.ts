@@ -10,6 +10,7 @@
 import { scheduler } from "node:timers/promises";
 import { logger } from "@gajae-code/utils";
 import {
+	type AggregateUsageFetchOptions,
 	type AuthCredential,
 	type AuthCredentialIfAbsentResult,
 	type AuthCredentialSnapshotEntry,
@@ -62,6 +63,16 @@ interface UsageCacheEntry {
 	fetchedAt: number;
 }
 
+/**
+ * Aggregate broker usage options exposed to AuthStorage and secret-safe control
+ * callers. They intentionally carry no credentials, report payloads, or hooks.
+ */
+export type RemoteUsageFetchOptions = AggregateUsageFetchOptions;
+
+function isAbortSignal(value: RemoteUsageFetchOptions | AbortSignal): value is AbortSignal {
+	return "aborted" in value && "addEventListener" in value;
+}
+
 export interface RemoteAuthCredentialStoreOptions {
 	client: AuthBrokerClient;
 	/**
@@ -84,8 +95,8 @@ export class RemoteAuthCredentialStore implements AuthCredentialStore {
 	#generation = 0;
 	#backgroundAbort = new AbortController();
 	#cache: Map<string, CacheEntry> = new Map();
-	#usageCache?: UsageCacheEntry;
-	#usageInflight?: Promise<UsageReport[] | null>;
+	#usageCache: Map<string, UsageCacheEntry> = new Map();
+	#usageInflight: Map<string, Promise<UsageReport[] | null>> = new Map();
 	#usageCacheEpoch = 0;
 	#closed = false;
 	/**
@@ -474,8 +485,8 @@ export class RemoteAuthCredentialStore implements AuthCredentialStore {
 	}
 
 	#invalidateUsageCache(): void {
-		this.#usageCache = undefined;
-		this.#usageInflight = undefined;
+		this.#usageCache.clear();
+		this.#usageInflight.clear();
 		this.#usageCacheEpoch += 1;
 	}
 
@@ -514,12 +525,15 @@ export class RemoteAuthCredentialStore implements AuthCredentialStore {
 
 	/**
 	 * Store-level hook consumed by `AuthStorage.fetchUsageReports()` — proxies
-	 * to the broker's `/v1/usage` endpoint. The broker's egress IP isn't
-	 * rate-limited by Anthropic's per-IP `/usage` cap the way a heavy
-	 * residential laptop is, so all credentials surface every cycle.
+	 * to the broker's `/v1/usage` endpoint. The broker's egress IP avoids the
+	 * per-IP rate limits a heavy residential client hits, while preserving an
+	 * exact optional provider filter.
 	 */
-	async fetchUsageReports(signal?: AbortSignal): Promise<UsageReport[] | null> {
-		return this.#raceWithSignal(this.#loadUsageReports(), signal);
+	fetchUsageReports(signal?: AbortSignal): Promise<UsageReport[] | null>;
+	fetchUsageReports(options?: RemoteUsageFetchOptions): Promise<UsageReport[] | null>;
+	fetchUsageReports(options: RemoteUsageFetchOptions | AbortSignal = {}): Promise<UsageReport[] | null> {
+		const resolved = isAbortSignal(options) ? { signal: options } : options;
+		return this.#raceWithSignal(this.#loadUsageReports(resolved), resolved.signal);
 	}
 
 	/**
@@ -569,27 +583,43 @@ export class RemoteAuthCredentialStore implements AuthCredentialStore {
 		});
 	}
 
-	#loadUsageReports(): Promise<UsageReport[] | null> {
-		const cached = this.#usageCache;
+	#usageCacheKey(options: RemoteUsageFetchOptions): string {
+		const providers = options.providers;
+		const providerFilter = providers === undefined ? "*" : [...new Set(providers)].sort().join("\n");
+		const mode = options.logDetails === false ? "silent" : "default";
+		return `${mode}:${Bun.hash(providerFilter).toString(16)}`;
+	}
+
+	#loadUsageReports(options: RemoteUsageFetchOptions = {}): Promise<UsageReport[] | null> {
+		const cacheKey = this.#usageCacheKey(options);
+		const cached = this.#usageCache.get(cacheKey);
 		if (cached && Date.now() - cached.fetchedAt < USAGE_CACHE_TTL_MS) {
 			return Promise.resolve(cached.reports);
 		}
-		if (this.#usageInflight) return this.#usageInflight;
+		const existing = this.#usageInflight.get(cacheKey);
+		if (existing) return existing;
 		const epoch = this.#usageCacheEpoch;
 		const inflight = this.#client
-			.fetchUsage()
+			.fetchUsage({
+				providers: options.providers,
+				logMode: options.logDetails === false ? "silent" : undefined,
+			})
 			.then(body => {
-				if (this.#usageCacheEpoch === epoch) this.#usageCache = { reports: body.reports, fetchedAt: Date.now() };
+				if (this.#usageCacheEpoch === epoch) {
+					this.#usageCache.set(cacheKey, { reports: body.reports, fetchedAt: Date.now() });
+				}
 				return body.reports;
 			})
 			.catch(error => {
-				logger.warn("auth-broker usage fetch failed", { error: String(error) });
+				if (options.logDetails !== false) {
+					logger.warn("auth-broker usage fetch failed", { error: String(error) });
+				}
 				return null;
 			})
 			.finally(() => {
-				if (this.#usageCacheEpoch === epoch) this.#usageInflight = undefined;
+				if (this.#usageCacheEpoch === epoch) this.#usageInflight.delete(cacheKey);
 			});
-		this.#usageInflight = inflight;
+		this.#usageInflight.set(cacheKey, inflight);
 		return inflight;
 	}
 

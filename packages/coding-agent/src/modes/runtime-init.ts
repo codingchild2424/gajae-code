@@ -67,6 +67,7 @@ export async function initializeExtensions(session: AgentSession, options: Initi
 			getThinkingVisibility: () => session.getThinkingVisibility(),
 			setThinkingVisibility: (visibility, persist) => session.setThinkingVisibility(visibility, persist),
 			cycleThinkingLevel: () => session.cycleThinkingLevel(),
+			cycleThinkingLevelForControl: () => session.cycleThinkingLevelForControl(),
 			setThinkingLevelForControl: (level, persist) => session.setThinkingLevelForControl(level, persist),
 			setThinkingVisibilityForControl: (visibility, persist) =>
 				session.setThinkingVisibilityForControl(visibility, persist),

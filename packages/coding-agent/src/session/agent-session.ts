@@ -76,6 +76,7 @@ import type {
 	ToolCall,
 	ToolChoice,
 	Usage,
+	UsageLimit,
 	UsageReport,
 } from "@gajae-code/ai";
 import {
@@ -186,7 +187,12 @@ import type {
 	TurnEndEvent,
 	TurnStartEvent,
 } from "../extensibility/extensions";
-import type { CompactOptions, ContextUsage } from "../extensibility/extensions/types";
+import type {
+	CompactOptions,
+	ContextUsage,
+	SafeUsageSummary,
+	SafeUsageWindow,
+} from "../extensibility/extensions/types";
 import { ExtensionToolWrapper } from "../extensibility/extensions/wrapper";
 import type { LoadedSubskillActivation } from "../extensibility/gjc-plugins";
 import { resolveCurrentPhaseForParent } from "../extensibility/gjc-plugins/injection";
@@ -249,7 +255,12 @@ import {
 import { assertWorkflowMutationAllowed } from "../skill-state/deep-interview-mutation-guard";
 import { invalidateHostMetadata } from "../ssh/connection-manager";
 import { buildVolatileProjectContext } from "../system-prompt";
-import { resolveThinkingLevelForModel, toReasoningEffort } from "../thinking";
+import {
+	parseThinkingLevel,
+	resolveRequestedThinkingLevelForModel,
+	resolveThinkingLevelForModel,
+	toReasoningEffort,
+} from "../thinking";
 import {
 	buildDiscoverableToolSearchIndex,
 	collectDiscoverableTools,
@@ -304,6 +315,7 @@ import type {
 	BranchSummaryEntry,
 	CompactionEntry,
 	NewSessionOptions,
+	ReasoningSelector,
 	SessionContext,
 	SessionManager,
 	SessionManagerCloseOutcome,
@@ -386,8 +398,10 @@ export interface AgentSessionConfig {
 	settings: Settings;
 	/** Models to cycle through with Alt+N (from --models flag) */
 	scopedModels?: ScopedModelSelection[];
-	/** Initial session thinking selector. */
+	/** Initial effective reasoning effort. */
 	thinkingLevel?: ThinkingLevel;
+	/** Initial raw reasoning selector. */
+	requestedThinkingLevel?: ReasoningSelector;
 	/** Prompt templates for expansion */
 	promptTemplates?: PromptTemplate[];
 	/** File-based slash commands for expansion */
@@ -1175,6 +1189,100 @@ export class StreamingEditFileCache {
 		return this.#totalBytes;
 	}
 }
+interface SafeUsageCandidate extends SafeUsageWindow {
+	fetchedAt: number;
+	order: number;
+}
+
+function classifySafeUsageWindow(report: UsageReport, limit: UsageLimit): SafeUsageWindow["kind"] | undefined {
+	if (report.provider === "anthropic") {
+		if (limit.id === "anthropic:5h") return "5h";
+		if (limit.id === "anthropic:7d") return "7d";
+		return undefined;
+	}
+	if (report.provider !== "openai-codex") return undefined;
+	const canonicalKind =
+		limit.id === "openai-codex:primary" ? "5h" : limit.id === "openai-codex:secondary" ? "7d" : undefined;
+	if (!canonicalKind) return undefined;
+	const window = limit.window;
+	if (!window) return undefined;
+	const idKind = window.id === "5h" ? "5h" : window.id === "7d" ? "7d" : undefined;
+	if (window.id !== "5h" && window.id !== "7d" && window.id !== "primary" && window.id !== "secondary") {
+		return undefined;
+	}
+	if (idKind && idKind !== canonicalKind) return undefined;
+	const duration = window.durationMs;
+	if (duration !== undefined) {
+		if (typeof duration !== "number" || !Number.isFinite(duration)) return undefined;
+		const durationKind =
+			Math.abs(duration - 18_000_000) <= 300_000
+				? "5h"
+				: Math.abs(duration - 604_800_000) <= 3_600_000
+					? "7d"
+					: undefined;
+		if (!durationKind || durationKind !== canonicalKind) return undefined;
+		return canonicalKind;
+	}
+	return idKind;
+}
+
+function safeUsedFraction(limit: UsageLimit): number | undefined {
+	const amount = limit.amount;
+	let value = amount.usedFraction;
+	if (value === undefined && amount.unit === "percent" && amount.used !== undefined) value = amount.used / 100;
+	if (value === undefined && amount.used !== undefined && amount.limit !== undefined && amount.limit > 0) {
+		value = amount.used / amount.limit;
+	}
+	return typeof value === "number" && Number.isFinite(value) ? Math.min(1, Math.max(0, value)) : undefined;
+}
+
+function shouldReplaceSafeUsage(current: SafeUsageCandidate, candidate: SafeUsageCandidate): boolean {
+	const currentFraction = current.usedFraction ?? -1;
+	const candidateFraction = candidate.usedFraction ?? -1;
+	if (candidateFraction !== currentFraction) return candidateFraction > currentFraction;
+	const currentReset = current.resetsAt ?? Number.POSITIVE_INFINITY;
+	const candidateReset = candidate.resetsAt ?? Number.POSITIVE_INFINITY;
+	if (candidateReset !== currentReset) return candidateReset < currentReset;
+	if (candidate.fetchedAt !== current.fetchedAt) return candidate.fetchedAt > current.fetchedAt;
+	return candidate.order < current.order;
+}
+
+function projectSafeUsageSummary(reports: UsageReport[]): SafeUsageSummary {
+	const selected = new Map<SafeUsageWindow["kind"], SafeUsageCandidate>();
+	let order = 0;
+	for (const report of reports) {
+		for (const limit of report.limits) {
+			const kind = classifySafeUsageWindow(report, limit);
+			if (!kind) continue;
+			const usedFraction = safeUsedFraction(limit);
+			const resetsAt = limit.window?.resetsAt;
+			const candidate: SafeUsageCandidate = {
+				kind,
+				fetchedAt: Number.isFinite(report.fetchedAt) ? report.fetchedAt : 0,
+				order: order++,
+				...(usedFraction === undefined ? {} : { usedFraction }),
+				...(typeof resetsAt === "number" && Number.isFinite(resetsAt) ? { resetsAt } : {}),
+			};
+			if (candidate.usedFraction === undefined && candidate.resetsAt === undefined) continue;
+			const current = selected.get(kind);
+			if (!current || shouldReplaceSafeUsage(current, candidate)) selected.set(kind, candidate);
+		}
+	}
+	return {
+		windows: (["5h", "7d"] as const).flatMap(kind => {
+			const candidate = selected.get(kind);
+			if (!candidate) return [];
+			return [
+				{
+					kind,
+					...(candidate.usedFraction === undefined ? {} : { usedFraction: candidate.usedFraction }),
+					...(candidate.resetsAt === undefined ? {} : { resetsAt: candidate.resetsAt }),
+				},
+			];
+		}),
+	};
+}
+
 export class AgentSession {
 	readonly agent: Agent;
 	readonly sessionManager: SessionManager;
@@ -1188,6 +1296,9 @@ export class AgentSession {
 
 	#scopedModels: ScopedModelSelection[];
 	#thinkingLevel: ThinkingLevel | undefined;
+	#requestedThinkingLevel: ReasoningSelector;
+	#thinkingVisibilityOverride = false;
+	#reasoningMutationTail: Promise<void> = Promise.resolve();
 	#activeModelProfile: string | undefined;
 	#defaultModelSelectionTail: Promise<void> = Promise.resolve();
 	#promptTemplates: PromptTemplate[];
@@ -1546,7 +1657,13 @@ export class AgentSession {
 		this.#retainedMemorySampler = config.retainedMemorySampler;
 		this.#ownedMcpManager = config.ownedMcpManager;
 		this.#scopedModels = config.scopedModels ?? [];
+		this.#requestedThinkingLevel = config.requestedThinkingLevel ?? ThinkingLevel.Inherit;
 		this.#thinkingLevel = config.thinkingLevel;
+		const persistedReasoning = this.sessionManager.buildSessionContext();
+		if (persistedReasoning.hideThinkingBlock !== undefined) {
+			this.#thinkingVisibilityOverride = true;
+			this.agent.hideThinkingSummary = persistedReasoning.hideThinkingBlock;
+		}
 		this.#promptTemplates = config.promptTemplates ?? [];
 		this.#slashCommands = config.slashCommands ?? [];
 		this.#extensionRunner = config.extensionRunner;
@@ -2079,10 +2196,18 @@ export class AgentSession {
 	// Event Subscription
 	// =========================================================================
 
-	/** Emit an event to all listeners */
+	/** Emit an event to all listeners. Reasoning listeners are isolated from committed control mutations. */
 	#emit(event: AgentSessionEvent): void {
-		for (const l of this.#eventListenerSnapshot) {
-			l(event);
+		for (const listener of this.#eventListenerSnapshot) {
+			if (event.type !== "thinking_level_changed") {
+				listener(event);
+				continue;
+			}
+			try {
+				listener(event);
+			} catch {
+				logger.warn("reasoning_listener_failed");
+			}
 		}
 	}
 
@@ -6704,6 +6829,7 @@ export class AgentSession {
 	 * @returns true if completed, false if cancelled by hook
 	 */
 	async newSession(options?: NewSessionOptions): Promise<boolean> {
+		await this.#waitForReasoningMutations();
 		const previousSessionFile = this.sessionFile;
 		const nextDiscoverySessionToolNames = this.#mcpDiscoveryEnabled
 			? [
@@ -6748,10 +6874,16 @@ export class AgentSession {
 		this.#pendingNextTurnMessages = [];
 		this.#scheduledHiddenNextTurnGeneration = undefined;
 
-		const inheritedThinkingLevel = resolveThinkingLevelForModel(this.model, this.#getInheritedThinkingLevel());
-		this.#thinkingLevel = inheritedThinkingLevel;
-		this.agent.setThinkingLevel(toReasoningEffort(inheritedThinkingLevel));
-		this.sessionManager.appendThinkingLevelChange(ThinkingLevel.Inherit);
+		this.#requestedThinkingLevel = ThinkingLevel.Inherit;
+		this.#thinkingVisibilityOverride = false;
+		this.agent.hideThinkingSummary = this.settings.get("hideThinkingBlock");
+		const inheritedThinkingLevel = this.#resolveRequestedThinkingLevel();
+		const reasoningCommit = await this.sessionManager.appendReasoningStateAtomic({
+			requestedThinkingLevel: ThinkingLevel.Inherit,
+			effectiveThinkingLevel: inheritedThinkingLevel,
+		});
+		if (reasoningCommit.kind !== "committed") this.#throwReasoningCommitFailure(reasoningCommit.kind);
+		this.#applyResolvedThinkingLevel(inheritedThinkingLevel);
 		if (this.model) {
 			this.sessionManager.appendModelChange(`${this.model.provider}/${this.model.id}`);
 		}
@@ -6791,6 +6923,7 @@ export class AgentSession {
 	 * session identity and durable history trail.
 	 */
 	async clearContext(): Promise<boolean> {
+		await this.#waitForReasoningMutations();
 		const sessionId = this.sessionId;
 		this.#disconnectFromAgent();
 		await this.abort();
@@ -6809,7 +6942,12 @@ export class AgentSession {
 		this.#pendingNextTurnMessages = [];
 		this.#scheduledHiddenNextTurnGeneration = undefined;
 
-		this.sessionManager.appendThinkingLevelChange(this.thinkingLevel);
+		const reasoningCommit = await this.sessionManager.appendReasoningStateAtomic({
+			requestedThinkingLevel: this.#requestedThinkingLevel,
+			effectiveThinkingLevel: this.#thinkingLevel,
+			hideThinkingBlock: this.#thinkingVisibilityOverride ? this.agent.hideThinkingSummary : undefined,
+		});
+		if (reasoningCommit.kind !== "committed") this.#throwReasoningCommitFailure(reasoningCommit.kind);
 		if (this.model) {
 			this.sessionManager.appendModelChange(`${this.model.provider}/${this.model.id}`);
 		}
@@ -6915,6 +7053,10 @@ export class AgentSession {
 			throw new Error(`No API key for ${model.provider}/${model.id}`);
 		}
 
+		await this.#waitForReasoningMutations();
+		if (options?.thinkingLevel !== undefined) {
+			await this.#persistRequestedThinkingLevelForModel(model, options.thinkingLevel);
+		}
 		this.#clearActiveRetryFallback();
 		this.#setModelWithProviderSessionReset(model);
 		this.sessionManager.appendModelChange(`${model.provider}/${model.id}`, role);
@@ -6923,10 +7065,7 @@ export class AgentSession {
 			this.#formatRoleModelValue(role, model, options?.selector, options?.thinkingLevel),
 		);
 		this.settings.getStorage()?.recordModelUsage(`${model.provider}/${model.id}`);
-
-		// Apply the explicitly selected thinking level when the selector supplies one;
-		// otherwise prefer the model's configured defaultLevel, then preserve the current level.
-		this.setThinkingLevel(options?.thinkingLevel ?? model.thinking?.defaultLevel ?? this.thinkingLevel);
+		this.#applyResolvedThinkingLevel(this.#resolveRequestedThinkingLevel());
 		await this.#syncEditToolModeAfterModelChange(previousEditMode);
 	}
 
@@ -6976,10 +7115,10 @@ export class AgentSession {
 	async setModelTemporary(
 		model: Model,
 		thinkingLevel?: ThinkingLevel,
-		options?: { persistAsSessionDefault?: boolean },
+		options?: { persistAsSessionDefault?: boolean; expectedSessionId?: string },
 	): Promise<void> {
 		const previousEditMode = this.#resolveActiveEditMode();
-		const expectedSessionId = this.sessionId;
+		const expectedSessionId = options?.expectedSessionId ?? this.sessionId;
 		const apiKey = await this.#modelRegistry.getApiKey(model, expectedSessionId);
 		if (this.sessionId !== expectedSessionId) {
 			throw new Error("Session changed while selecting model");
@@ -6988,6 +7127,9 @@ export class AgentSession {
 			throw new Error(`No API key for ${model.provider}/${model.id}`);
 		}
 
+		await this.#waitForReasoningMutations();
+		if (thinkingLevel !== undefined) await this.#persistRequestedThinkingLevelForModel(model, thinkingLevel);
+		if (this.sessionId !== expectedSessionId) throw new Error("Session changed while selecting model");
 		this.#clearActiveRetryFallback();
 		this.#setModelWithProviderSessionReset(model);
 		this.sessionManager.appendModelChange(
@@ -6995,10 +7137,7 @@ export class AgentSession {
 			options?.persistAsSessionDefault ? "default" : "temporary",
 		);
 		this.settings.getStorage()?.recordModelUsage(`${model.provider}/${model.id}`);
-
-		// Apply explicit thinking level if given; otherwise prefer the model's
-		// configured defaultLevel; otherwise re-clamp the current level.
-		this.setThinkingLevel(thinkingLevel ?? model.thinking?.defaultLevel ?? this.thinkingLevel);
+		this.#applyResolvedThinkingLevel(this.#resolveRequestedThinkingLevel());
 		await this.#syncEditToolModeAfterModelChange(previousEditMode);
 	}
 
@@ -7008,7 +7147,7 @@ export class AgentSession {
 	async setModelTemporaryForControl(model: Model, expectedSessionId: string = this.sessionId): Promise<boolean> {
 		if (expectedSessionId !== this.sessionId) return false;
 		try {
-			await this.setModelTemporary(model);
+			await this.setModelTemporary(model, undefined, { expectedSessionId });
 			return expectedSessionId === this.sessionId;
 		} catch {
 			logger.warn("session: temporary model control failed");
@@ -7025,6 +7164,7 @@ export class AgentSession {
 		this.#defaultModelSelectionTail = transaction.promise;
 		try {
 			await predecessor;
+			await this.#waitForReasoningMutations();
 			if (thinkingLevel === ThinkingLevel.Inherit) {
 				throw new Error("Default model selection cannot inherit a thinking level");
 			}
@@ -7044,11 +7184,7 @@ export class AgentSession {
 				formatModelSelectorValue(`${model.provider}/${model.id}`, effectiveLevel),
 			);
 			try {
-				const previousThinkingLevel = this.thinkingLevel;
 				await this.setModelTemporary(model, effectiveLevel);
-				if (this.thinkingLevel === previousThinkingLevel) {
-					this.sessionManager.appendThinkingLevelChange(this.thinkingLevel);
-				}
 				this.sessionManager.appendModelChange(`${model.provider}/${model.id}`, "default");
 			} catch (error) {
 				await this.settings.setGlobalModelRoleAndFlush("default", previousDefaultModelRole).catch(rollbackError => {
@@ -7071,6 +7207,7 @@ export class AgentSession {
 	 * @returns The new model info, or undefined if only one model available
 	 */
 	async cycleModel(direction: "forward" | "backward" = "forward"): Promise<ModelCycleResult | undefined> {
+		await this.#waitForReasoningMutations();
 		if (this.#scopedModels.length > 0) {
 			return this.#cycleScopedModel(direction);
 		}
@@ -7137,10 +7274,9 @@ export class AgentSession {
 		if (options?.temporary) {
 			await this.setModelTemporary(next.model, next.explicitThinkingLevel ? next.thinkingLevel : undefined);
 		} else {
-			await this.setModel(next.model, next.role);
-			if (next.explicitThinkingLevel && next.thinkingLevel !== undefined) {
-				this.setThinkingLevel(next.thinkingLevel);
-			}
+			await this.setModel(next.model, next.role, {
+				thinkingLevel: next.explicitThinkingLevel ? next.thinkingLevel : undefined,
+			});
 		}
 
 		return { model: next.model, thinkingLevel: this.thinkingLevel, role: next.role };
@@ -7181,15 +7317,16 @@ export class AgentSession {
 		const nextIndex = direction === "forward" ? (currentIndex + 1) % len : (currentIndex - 1 + len) % len;
 		const next = scopedModels[nextIndex];
 
-		// Apply model
+		await this.#waitForReasoningMutations();
+		if (next.thinkingLevel !== undefined) {
+			await this.#persistRequestedThinkingLevelForModel(next.model, next.thinkingLevel);
+		}
 		this.#clearActiveRetryFallback();
 		this.#setModelWithProviderSessionReset(next.model);
 		this.sessionManager.appendModelChange(`${next.model.provider}/${next.model.id}`);
 		this.settings.setModelRole("default", this.#formatRoleModelValue("default", next.model));
 		this.settings.getStorage()?.recordModelUsage(`${next.model.provider}/${next.model.id}`);
-
-		// Apply the scoped model's configured thinking level
-		this.setThinkingLevel(next.thinkingLevel);
+		this.#applyResolvedThinkingLevel(this.#resolveRequestedThinkingLevel());
 		await this.#syncEditToolModeAfterModelChange(previousEditMode);
 
 		return { model: next.model, thinkingLevel: this.thinkingLevel, isScoped: true };
@@ -7213,13 +7350,13 @@ export class AgentSession {
 			throw new Error(`No API key for ${nextModel.provider}/${nextModel.id}`);
 		}
 
+		await this.#waitForReasoningMutations();
 		this.#clearActiveRetryFallback();
 		this.#setModelWithProviderSessionReset(nextModel);
 		this.sessionManager.appendModelChange(`${nextModel.provider}/${nextModel.id}`);
 		this.settings.setModelRole("default", this.#formatRoleModelValue("default", nextModel));
 		this.settings.getStorage()?.recordModelUsage(`${nextModel.provider}/${nextModel.id}`);
-		// Re-apply the current thinking level for the newly selected model
-		this.setThinkingLevel(this.thinkingLevel);
+		this.#applyResolvedThinkingLevel(this.#resolveRequestedThinkingLevel());
 		await this.#syncEditToolModeAfterModelChange(previousEditMode);
 
 		return { model: nextModel, thinkingLevel: this.thinkingLevel, isScoped: false };
@@ -7237,74 +7374,197 @@ export class AgentSession {
 	// =========================================================================
 
 	#getInheritedThinkingLevel(): ThinkingLevel | undefined {
+		const defaultRole = this.settings.getModelRole("default");
+		const roleSelector = defaultRole ? extractExplicitThinkingSelector(defaultRole, this.settings) : undefined;
+		if (roleSelector !== undefined) return roleSelector;
 		if (this.settings.has("defaultThinkingLevel")) return this.settings.get("defaultThinkingLevel");
 		return this.model?.thinking?.defaultLevel ?? this.settings.get("defaultThinkingLevel");
 	}
 
-	/**
-	 * Set thinking level.
-	 * Saves the effective metadata-clamped level to the session, and to settings when requested.
-	 */
-	setThinkingLevel(level: ThinkingLevel | undefined, persist: boolean = false): void {
-		const effectiveLevel = resolveThinkingLevelForModel(this.model, level);
-		const isChanging = effectiveLevel !== this.#thinkingLevel;
+	#resolveRequestedThinkingLevel(): ThinkingLevel | undefined {
+		return resolveRequestedThinkingLevelForModel(
+			this.model,
+			this.#requestedThinkingLevel,
+			this.#getInheritedThinkingLevel(),
+		);
+	}
 
+	#applyResolvedThinkingLevel(effectiveLevel: ThinkingLevel | undefined): void {
+		const changed = effectiveLevel !== this.#thinkingLevel;
 		this.#thinkingLevel = effectiveLevel;
 		this.agent.setThinkingLevel(toReasoningEffort(effectiveLevel));
+		if (changed) this.#emit({ type: "thinking_level_changed", thinkingLevel: effectiveLevel });
+	}
 
-		if (persist) {
-			const persistedLevel = level === ThinkingLevel.Inherit ? getDefault("defaultThinkingLevel") : effectiveLevel;
-			if (persistedLevel !== undefined) this.settings.set("defaultThinkingLevel", persistedLevel);
-		}
+	#queueReasoningMutation<T>(operation: () => Promise<T>): Promise<T> {
+		const result = this.#reasoningMutationTail.then(operation, operation);
+		this.#reasoningMutationTail = result.then(
+			() => undefined,
+			() => undefined,
+		);
+		return result;
+	}
 
-		if (isChanging) {
-			this.sessionManager.appendThinkingLevelChange(effectiveLevel);
-			this.#emit({ type: "thinking_level_changed", thinkingLevel: effectiveLevel });
+	async #waitForReasoningMutations(): Promise<void> {
+		await this.#reasoningMutationTail;
+	}
+
+	#throwReasoningCommitFailure(kind: "not_committed" | "durability_uncertain"): never {
+		logger.warn(
+			kind === "durability_uncertain" ? "session_reasoning_commit_uncertain" : "session_reasoning_commit_failed",
+		);
+		throw new Error(
+			kind === "durability_uncertain"
+				? "Reasoning settings durability is uncertain."
+				: "Reasoning settings could not be saved.",
+		);
+	}
+
+	#throwSettingsCommitFailure(kind: "not_committed" | "durability_uncertain" | "superseded"): never {
+		logger.warn(
+			kind === "superseded"
+				? "settings_commit_superseded"
+				: kind === "durability_uncertain"
+					? "settings_commit_uncertain"
+					: "settings_commit_failed",
+		);
+		throw new Error(
+			kind === "superseded"
+				? "Reasoning settings update was superseded."
+				: kind === "durability_uncertain"
+					? "Reasoning settings durability is uncertain."
+					: "Reasoning settings could not be saved.",
+		);
+	}
+
+	#nextThinkingSelector(): ReasoningSelector | undefined {
+		if (!this.model?.reasoning) return undefined;
+		const supported = new Set(this.getAvailableThinkingLevels());
+		const candidates: ReasoningSelector[] = [
+			ThinkingLevel.Off,
+			"minimal",
+			"low",
+			"medium",
+			"high",
+			"xhigh",
+			"max",
+		].filter((level): level is ReasoningSelector => level === ThinkingLevel.Off || supported.has(level as Effort));
+		if (candidates.length === 0) return undefined;
+		const baseline =
+			this.#requestedThinkingLevel === ThinkingLevel.Inherit
+				? this.#getInheritedThinkingLevel()
+				: this.#requestedThinkingLevel;
+		const effectiveBaseline = resolveThinkingLevelForModel(this.model, parseThinkingLevel(baseline));
+		const index = effectiveBaseline === undefined ? -1 : candidates.indexOf(effectiveBaseline);
+		return candidates[(index + 1) % candidates.length];
+	}
+
+	async #commitSessionReasoningState(
+		requestedThinkingLevel: ReasoningSelector,
+		visibility?: "visible" | "hidden",
+	): Promise<ThinkingLevel | undefined> {
+		const effectiveThinkingLevel = this.#resolveThinkingLevelForSelector(requestedThinkingLevel);
+		const hideThinkingBlock =
+			visibility === undefined
+				? this.#thinkingVisibilityOverride
+					? this.agent.hideThinkingSummary
+					: undefined
+				: visibility === "hidden";
+		const result = await this.sessionManager.appendReasoningStateAtomic({
+			requestedThinkingLevel,
+			effectiveThinkingLevel,
+			hideThinkingBlock,
+		});
+		if (result.kind !== "committed") this.#throwReasoningCommitFailure(result.kind);
+		this.#requestedThinkingLevel = requestedThinkingLevel;
+		if (visibility !== undefined) {
+			this.#thinkingVisibilityOverride = true;
+			this.agent.hideThinkingSummary = visibility === "hidden";
 		}
+		this.#applyResolvedThinkingLevel(effectiveThinkingLevel);
+		return effectiveThinkingLevel;
+	}
+
+	#resolveThinkingLevelForSelector(selector: ReasoningSelector): ThinkingLevel | undefined {
+		return resolveRequestedThinkingLevelForModel(this.model, selector, this.#getInheritedThinkingLevel());
+	}
+
+	#persistRequestedThinkingLevelForModel(model: Model, requestedThinkingLevel: ReasoningSelector): Promise<void> {
+		return this.#queueReasoningMutation(async () => {
+			const result = await this.sessionManager.appendReasoningStateAtomic({
+				requestedThinkingLevel,
+				effectiveThinkingLevel: resolveRequestedThinkingLevelForModel(
+					model,
+					requestedThinkingLevel,
+					this.#getInheritedThinkingLevel(),
+				),
+				hideThinkingBlock: this.#thinkingVisibilityOverride ? this.agent.hideThinkingSummary : undefined,
+			});
+			if (result.kind !== "committed") this.#throwReasoningCommitFailure(result.kind);
+			this.#requestedThinkingLevel = requestedThinkingLevel;
+		});
+	}
+
+	async #commitGlobalReasoningLevel(requestedThinkingLevel: ReasoningSelector): Promise<ThinkingLevel | undefined> {
+		const outcome = await this.settings.mutateRawGlobalAtomic(
+			"defaultThinkingLevel",
+			requestedThinkingLevel === ThinkingLevel.Inherit
+				? { kind: "delete" }
+				: { kind: "set", value: requestedThinkingLevel },
+		);
+		if (outcome.kind !== "committed") this.#throwSettingsCommitFailure(outcome.kind);
+		if (!outcome.current || !this.settings.isRawGlobalGenerationCurrent("defaultThinkingLevel", outcome.generation)) {
+			this.#throwSettingsCommitFailure("superseded");
+		}
+		if (this.#requestedThinkingLevel === ThinkingLevel.Inherit) {
+			const effectiveThinkingLevel = this.#resolveRequestedThinkingLevel();
+			this.#applyResolvedThinkingLevel(effectiveThinkingLevel);
+			return effectiveThinkingLevel;
+		}
+		return this.#thinkingLevel;
+	}
+
+	async #commitGlobalReasoningVisibility(visibility: "visible" | "hidden"): Promise<void> {
+		const outcome = await this.settings.mutateRawGlobalAtomic("hideThinkingBlock", {
+			kind: "set",
+			value: visibility === "hidden",
+		});
+		if (outcome.kind !== "committed") this.#throwSettingsCommitFailure(outcome.kind);
+		if (!outcome.current || !this.settings.isRawGlobalGenerationCurrent("hideThinkingBlock", outcome.generation)) {
+			this.#throwSettingsCommitFailure("superseded");
+		}
+		if (!this.#thinkingVisibilityOverride) this.agent.hideThinkingSummary = this.settings.get("hideThinkingBlock");
 	}
 
 	/**
-	 * Set thinking level from a control surface. Global changes are durable or rolled back.
+	 * Set an explicit session selector. Legacy callers retain their synchronous behavior.
 	 */
-	async setThinkingLevelForControl(level: ThinkingLevel, persist: boolean): Promise<void> {
-		const previousThinkingLevel = this.thinkingLevel;
-		const previousScope = this.getThinkingScopeForControl();
-		if (!persist) {
-			this.setThinkingLevel(level === ThinkingLevel.Inherit ? this.#getInheritedThinkingLevel() : level);
-			if (level === ThinkingLevel.Inherit || this.thinkingLevel === previousThinkingLevel) {
-				this.sessionManager.appendThinkingLevelChange(level);
+	setThinkingLevel(level: ThinkingLevel | undefined, persist: boolean = false): void {
+		this.#requestedThinkingLevel = level ?? ThinkingLevel.Inherit;
+		const effectiveLevel = this.#resolveRequestedThinkingLevel();
+		if (persist) {
+			const persistedLevel = level === ThinkingLevel.Inherit ? getDefault("defaultThinkingLevel") : effectiveLevel;
+			if (persistedLevel !== undefined && persistedLevel !== ThinkingLevel.Inherit) {
+				this.settings.set("defaultThinkingLevel", persistedLevel);
 			}
-			return;
 		}
+		this.sessionManager.appendThinkingLevelChange(effectiveLevel);
+		this.#applyResolvedThinkingLevel(effectiveLevel);
+	}
 
-		const previousDefaultThinkingLevel = this.settings.getGlobal("defaultThinkingLevel");
-		if (level === ThinkingLevel.Inherit) {
-			const defaultLevel = getDefault("defaultThinkingLevel");
-			this.settings.set("defaultThinkingLevel", defaultLevel);
-			this.setThinkingLevel(this.#getInheritedThinkingLevel());
-		} else {
-			this.setThinkingLevel(level, true);
-		}
-		try {
-			await this.settings.flushOrThrow();
-			this.sessionManager.appendThinkingLevelChange(ThinkingLevel.Inherit);
-		} catch {
-			this.settings.set("defaultThinkingLevel", previousDefaultThinkingLevel ?? getDefault("defaultThinkingLevel"));
-			this.setThinkingLevel(previousThinkingLevel);
-			this.sessionManager.appendThinkingLevelChange(
-				previousScope === "global config" ? ThinkingLevel.Inherit : previousThinkingLevel,
-			);
-			await this.settings.flushOrThrow().catch(() => {});
-			throw new Error("Unable to persist reasoning settings.");
-		}
+	/** Set reasoning effort through the serialized, persistence-first control path. */
+	setThinkingLevelForControl(level: ThinkingLevel, persist: boolean): Promise<void> {
+		return this.#queueReasoningMutation(async () => {
+			if (persist) {
+				await this.#commitGlobalReasoningLevel(level);
+			} else {
+				await this.#commitSessionReasoningState(level);
+			}
+		});
 	}
 
 	getThinkingScopeForControl(): "session" | "global config" {
-		const latest = this.sessionManager
-			.getBranch()
-			.toReversed()
-			.find(entry => entry.type === "thinking_level_change");
-		return latest && latest.thinkingLevel !== ThinkingLevel.Inherit ? "session" : "global config";
+		return this.#requestedThinkingLevel === ThinkingLevel.Inherit ? "global config" : "session";
 	}
 
 	getThinkingVisibility(): "visible" | "hidden" {
@@ -7315,47 +7575,40 @@ export class AgentSession {
 		this.agent.hideThinkingSummary = visibility === "hidden";
 		if (persist) {
 			this.settings.set("hideThinkingBlock", visibility === "hidden");
+		} else {
+			this.#thinkingVisibilityOverride = true;
 		}
 	}
 
-	/**
-	 * Set thinking visibility from a control surface. Global changes are durable or rolled back.
-	 */
-	async setThinkingVisibilityForControl(visibility: "visible" | "hidden", persist: boolean): Promise<void> {
-		if (!persist) {
-			this.setThinkingVisibility(visibility);
-			return;
-		}
-
-		const previousVisibility = this.getThinkingVisibility();
-		const previousHideThinkingBlock = this.settings.getGlobal("hideThinkingBlock");
-		this.setThinkingVisibility(visibility, true);
-		try {
-			await this.settings.flushOrThrow();
-		} catch {
-			this.settings.set("hideThinkingBlock", previousHideThinkingBlock ?? getDefault("hideThinkingBlock"));
-			this.setThinkingVisibility(previousVisibility);
-			await this.settings.flushOrThrow().catch(() => {});
-			throw new Error("Unable to persist reasoning settings.");
-		}
+	/** Set thinking visibility through the serialized, persistence-first control path. */
+	setThinkingVisibilityForControl(visibility: "visible" | "hidden", persist: boolean): Promise<void> {
+		return this.#queueReasoningMutation(async () => {
+			if (persist) {
+				await this.#commitGlobalReasoningVisibility(visibility);
+			} else {
+				await this.#commitSessionReasoningState(this.#requestedThinkingLevel, visibility);
+			}
+		});
 	}
 
-	/**
-	 * Cycle to next thinking level.
-	 * @returns New level, or undefined if model doesn't support thinking
-	 */
+	/** Cycle reasoning synchronously for legacy callers. */
 	cycleThinkingLevel(): ThinkingLevel | undefined {
-		if (!this.model?.reasoning) return undefined;
+		const next = this.#nextThinkingSelector();
+		if (!next) return undefined;
+		const parsed = parseThinkingLevel(next);
+		if (!parsed) return undefined;
+		this.setThinkingLevel(parsed);
+		return parsed;
+	}
 
-		const levels = [ThinkingLevel.Off, ...this.getAvailableThinkingLevels()];
-		const currentLevel = this.thinkingLevel === ThinkingLevel.Inherit ? ThinkingLevel.Off : this.thinkingLevel;
-		const currentIndex = currentLevel ? levels.indexOf(currentLevel) : -1;
-		const nextIndex = (currentIndex + 1) % levels.length;
-		const nextLevel = levels[nextIndex];
-		if (!nextLevel) return undefined;
-
-		this.setThinkingLevel(nextLevel);
-		return nextLevel;
+	/** Cycle reasoning through the serialized, persistence-first control path. */
+	cycleThinkingLevelForControl(): Promise<ThinkingLevel | undefined> {
+		return this.#queueReasoningMutation(async () => {
+			const next = this.#nextThinkingSelector();
+			if (!next) return undefined;
+			await this.#commitSessionReasoningState(next);
+			return parseThinkingLevel(next);
+		});
 	}
 
 	/**
@@ -9749,12 +10002,12 @@ export class AgentSession {
 		}
 
 		const currentThinkingLevel = this.thinkingLevel;
-		const nextThinkingLevel = selector.thinkingLevel ?? currentThinkingLevel;
-
+		await this.#waitForReasoningMutations();
 		this.#setModelWithProviderSessionReset(candidate);
 		this.sessionManager.appendModelChange(`${candidate.provider}/${candidate.id}`, "temporary");
 		this.settings.getStorage()?.recordModelUsage(`${candidate.provider}/${candidate.id}`);
-		this.setThinkingLevel(nextThinkingLevel);
+		this.#applyResolvedThinkingLevel(this.#resolveRequestedThinkingLevel());
+		const nextThinkingLevel = this.thinkingLevel;
 		if (!this.#activeRetryFallback) {
 			this.#activeRetryFallback = {
 				role,
@@ -9795,11 +10048,7 @@ export class AgentSession {
 		if (!this.#activeRetryFallback) return;
 		if (this.#getRetryFallbackRevertPolicy() !== "cooldown-expiry") return;
 
-		const {
-			originalSelector: originalSelectorRaw,
-			originalThinkingLevel,
-			lastAppliedFallbackThinkingLevel,
-		} = this.#activeRetryFallback;
+		const { originalSelector: originalSelectorRaw } = this.#activeRetryFallback;
 		const originalSelector = parseRetryFallbackSelector(originalSelectorRaw);
 		if (!originalSelector) {
 			this.#clearActiveRetryFallback();
@@ -9822,13 +10071,11 @@ export class AgentSession {
 		const apiKey = await this.#modelRegistry.getApiKey(primaryModel, this.sessionId);
 		if (!apiKey) return;
 
-		const currentThinkingLevel = this.thinkingLevel;
-		const thinkingToApply =
-			currentThinkingLevel === lastAppliedFallbackThinkingLevel ? originalThinkingLevel : currentThinkingLevel;
+		await this.#waitForReasoningMutations();
 		this.#setModelWithProviderSessionReset(primaryModel);
 		this.sessionManager.appendModelChange(`${primaryModel.provider}/${primaryModel.id}`, "temporary");
 		this.settings.getStorage()?.recordModelUsage(`${primaryModel.provider}/${primaryModel.id}`);
-		this.setThinkingLevel(thinkingToApply);
+		this.#applyResolvedThinkingLevel(this.#resolveRequestedThinkingLevel());
 		this.#clearActiveRetryFallback();
 	}
 
@@ -11007,6 +11254,7 @@ export class AgentSession {
 	 * @returns true if switch completed, false if cancelled by hook
 	 */
 	async switchSession(sessionPath: string): Promise<boolean> {
+		await this.#waitForReasoningMutations();
 		const previousSessionFile = this.sessionManager.getSessionFile();
 		const switchingToDifferentSession = previousSessionFile
 			? path.resolve(previousSessionFile) !== path.resolve(sessionPath)
@@ -11041,6 +11289,9 @@ export class AgentSession {
 		const previousScheduledHiddenNextTurnGeneration = this.#scheduledHiddenNextTurnGeneration;
 		const previousModel = this.model;
 		const previousThinkingLevel = this.#thinkingLevel;
+		const previousRequestedThinkingLevel = this.#requestedThinkingLevel;
+		const previousThinkingVisibilityOverride = this.#thinkingVisibilityOverride;
+		const previousHideThinkingSummary = this.agent.hideThinkingSummary;
 		const previousServiceTier = this.agent.serviceTier;
 		const previousSelectedMCPToolNames = new Set(this.#selectedMCPToolNames);
 		const previousTools = [...this.agent.state.tools];
@@ -11093,6 +11344,7 @@ export class AgentSession {
 				this.#closeAllProviderSessions("session reload");
 			}
 
+			await this.#waitForReasoningMutations();
 			// Restore model if saved
 			const defaultModelStr = sessionContext.models.default;
 			if (defaultModelStr) {
@@ -11119,23 +11371,16 @@ export class AgentSession {
 				}
 			}
 
-			const hasThinkingEntry = this.sessionManager.getBranch().some(entry => entry.type === "thinking_level_change");
 			const hasServiceTierEntry = this.sessionManager
 				.getBranch()
 				.some(entry => entry.type === "service_tier_change");
-			const defaultThinkingLevel = this.settings.get("defaultThinkingLevel");
 			const configuredServiceTier = this.settings.get("serviceTier");
-			const persistedThinkingLevel = hasThinkingEntry
-				? (sessionContext.thinkingLevel as ThinkingLevel | undefined)
-				: defaultThinkingLevel;
-			const nextThinkingLevel = resolveThinkingLevelForModel(
-				this.model,
-				persistedThinkingLevel === ThinkingLevel.Inherit
-					? this.#getInheritedThinkingLevel()
-					: persistedThinkingLevel,
-			);
-			this.#thinkingLevel = nextThinkingLevel;
-			this.agent.setThinkingLevel(toReasoningEffort(nextThinkingLevel));
+			this.#requestedThinkingLevel = sessionContext.requestedThinkingLevel ?? ThinkingLevel.Inherit;
+			this.#thinkingVisibilityOverride = sessionContext.hideThinkingBlock !== undefined;
+			this.agent.hideThinkingSummary = this.#thinkingVisibilityOverride
+				? sessionContext.hideThinkingBlock === true
+				: this.settings.get("hideThinkingBlock");
+			this.#applyResolvedThinkingLevel(this.#resolveRequestedThinkingLevel());
 			this.agent.serviceTier = hasServiceTierEntry
 				? sessionContext.serviceTier
 				: configuredServiceTier === "none"
@@ -11183,8 +11428,10 @@ export class AgentSession {
 			if (previousModel) {
 				this.agent.setModel(previousModel);
 			}
-			this.#thinkingLevel = previousThinkingLevel;
-			this.agent.setThinkingLevel(toReasoningEffort(previousThinkingLevel));
+			this.#requestedThinkingLevel = previousRequestedThinkingLevel;
+			this.#thinkingVisibilityOverride = previousThinkingVisibilityOverride;
+			this.agent.hideThinkingSummary = previousHideThinkingSummary;
+			this.#applyResolvedThinkingLevel(previousThinkingLevel);
 			this.agent.serviceTier = previousServiceTier;
 			this.#syncTodoPhasesFromBranch();
 			this.#reconnectToAgent();
@@ -11678,13 +11925,16 @@ export class AgentSession {
 		});
 	}
 
-	async fetchUsageReportsForControl(): Promise<UsageReport[] | null> {
+	async fetchUsageReportsForControl(): Promise<SafeUsageSummary | null> {
 		const authStorage = this.#modelRegistry.authStorage;
-		if (!authStorage.fetchUsageReports) return null;
-		return authStorage.fetchUsageReports({
-			baseUrlResolver: provider => this.#modelRegistry.getProviderBaseUrl?.(provider),
+		const provider = this.model?.provider;
+		if (!authStorage.fetchUsageReports || !provider) return null;
+		const reports = await authStorage.fetchUsageReports({
+			baseUrlResolver: candidate => this.#modelRegistry.getProviderBaseUrl?.(candidate),
+			providers: [provider],
 			logDetails: false,
 		});
+		return reports ? projectSafeUsageSummary(reports.filter(report => report.provider === provider)) : null;
 	}
 
 	/**

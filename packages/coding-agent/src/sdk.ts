@@ -111,7 +111,7 @@ import { AgentSession, type ForkContextSeed } from "./session/agent-session";
 import { resolveAuthBrokerConfig } from "./session/auth-broker-config";
 import { AuthBrokerClient, AuthStorage, RemoteAuthCredentialStore } from "./session/auth-storage";
 import { type CustomMessage, convertToLlm } from "./session/messages";
-import { SessionManager } from "./session/session-manager";
+import { type ReasoningSelector, SessionManager, type ThinkingLevelChangeEntry } from "./session/session-manager";
 import { formatNoModelsAvailableFallback } from "./setup/model-onboarding-guidance";
 import { closeAllConnections } from "./ssh/connection-manager";
 import { unmountAll } from "./ssh/sshfs-mount";
@@ -284,7 +284,7 @@ export interface CreateAgentSessionOptions {
 	/** Raw model pattern string (e.g. from --model CLI flag) to resolve after extensions load.
 	 * Used when model lookup is deferred because extension-provided models aren't registered yet. */
 	modelPattern?: string;
-	/** Thinking selector. Default: from settings, else unset */
+	/** Explicit launch/session reasoning selector. Inherited defaults are resolved separately. */
 	thinkingLevel?: ThinkingLevel;
 	/** Runtime substitution metadata for the initial model_change session event. */
 	modelSubstitution?: { requestedModel: Model; reason: string };
@@ -1058,7 +1058,6 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 	);
 	const existingBranch = logger.time("getSessionBranch", () => sessionManager.getBranch());
 	const hasExistingSession = existingBranch.length > 0;
-	const hasThinkingEntry = existingBranch.some(entry => entry.type === "thinking_level_change");
 	const hasServiceTierEntry = existingBranch.some(entry => entry.type === "service_tier_change");
 
 	const hasExplicitModel = options.model !== undefined || options.modelPattern !== undefined;
@@ -1108,39 +1107,30 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 
 	const taskDepth = options.taskDepth ?? 0;
 
-	let thinkingLevel = options.thinkingLevel;
+	const latestThinkingEntry = existingBranch
+		.toReversed()
+		.find((entry): entry is ThinkingLevelChangeEntry => entry.type === "thinking_level_change");
+	const requestedThinkingLevel: ReasoningSelector =
+		options.thinkingLevel ??
+		latestThinkingEntry?.requestedThinkingLevel ??
+		(latestThinkingEntry
+			? latestThinkingEntry.thinkingLevel === null
+				? ThinkingLevel.Off
+				: (parseThinkingLevel(latestThinkingEntry.thinkingLevel) ?? ThinkingLevel.Inherit)
+			: ThinkingLevel.Inherit);
 	const hasExplicitDefaultThinkingLevel = settings.has("defaultThinkingLevel");
-	let thinkingLevelFromSchemaDefault = false;
-
-	// If session has data and includes a thinking entry, restore it
-	if (thinkingLevel === undefined && hasExistingSession && hasThinkingEntry) {
-		thinkingLevel = parseThinkingLevel(existingSession.thinkingLevel);
-	}
-
-	if (thinkingLevel === undefined && !hasExplicitModel && !hasThinkingEntry && defaultRoleSpec.explicitThinkingLevel) {
-		thinkingLevel = defaultRoleSpec.thinkingLevel;
-	}
-
-	// An explicit user/project default should win over the model's bundled
-	// defaultLevel. The schema default is only a final fallback so model metadata
-	// can keep driving first-run behavior until the user chooses "Set as default".
-	if (thinkingLevel === undefined && hasExplicitDefaultThinkingLevel) {
-		thinkingLevel = settings.get("defaultThinkingLevel");
-	}
-
-	if (thinkingLevel === undefined && model?.thinking?.defaultLevel !== undefined) {
-		thinkingLevel = model.thinking.defaultLevel;
-	}
-
-	if (thinkingLevel === undefined) {
-		thinkingLevel = settings.get("defaultThinkingLevel");
-		thinkingLevelFromSchemaDefault = true;
-	}
+	const resolveInheritedThinkingLevel = (activeModel: Model | undefined): ThinkingLevel | undefined => {
+		if (!hasExplicitModel && defaultRoleSpec.explicitThinkingLevel) return defaultRoleSpec.thinkingLevel;
+		if (hasExplicitDefaultThinkingLevel) return settings.get("defaultThinkingLevel");
+		return activeModel?.thinking?.defaultLevel ?? settings.get("defaultThinkingLevel");
+	};
+	let thinkingLevel = resolveThinkingLevelForModel(
+		model,
+		requestedThinkingLevel === ThinkingLevel.Inherit
+			? resolveInheritedThinkingLevel(model)
+			: parseThinkingLevel(requestedThinkingLevel),
+	);
 	if (model) {
-		const resolvedModel = model;
-		thinkingLevel = logger.time("resolveThinkingLevelForModel", () =>
-			resolveThinkingLevelForModel(resolvedModel, thinkingLevel),
-		);
 		// Fire-and-forget TLS+H2 handshake to the model's host so it overlaps
 		// with the rest of session setup (extension/skill load, tool registry,
 		// system prompt build). Without this, the first `fetch(...)` pays the
@@ -1701,11 +1691,12 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 			if (resolved) {
 				model = resolved;
 				modelFallbackMessage = undefined;
-				if (thinkingLevelFromSchemaDefault && resolved.thinking?.defaultLevel !== undefined) {
-					thinkingLevel = resolved.thinking.defaultLevel;
-					thinkingLevelFromSchemaDefault = false;
-				}
-				thinkingLevel = resolveThinkingLevelForModel(resolved, thinkingLevel);
+				thinkingLevel = resolveThinkingLevelForModel(
+					resolved,
+					requestedThinkingLevel === ThinkingLevel.Inherit
+						? resolveInheritedThinkingLevel(resolved)
+						: parseThinkingLevel(requestedThinkingLevel),
+				);
 			} else {
 				modelFallbackMessage = `Model "${options.modelPattern}" not found`;
 			}
@@ -2213,6 +2204,12 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 			).seedNormalizedMessages(options.forkContextSeed.messages);
 		}
 
+		thinkingLevel = resolveThinkingLevelForModel(
+			model,
+			requestedThinkingLevel === ThinkingLevel.Inherit
+				? resolveInheritedThinkingLevel(model)
+				: parseThinkingLevel(requestedThinkingLevel),
+		);
 		agent = new Agent({
 			initialState: {
 				systemPrompt,
@@ -2326,7 +2323,13 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 						: undefined,
 				);
 			}
-			sessionManager.appendThinkingLevelChange(ThinkingLevel.Inherit);
+			const initialReasoningCommit = await sessionManager.appendReasoningStateAtomic({
+				requestedThinkingLevel,
+				effectiveThinkingLevel: thinkingLevel,
+			});
+			if (initialReasoningCommit.kind !== "committed") {
+				throw new Error("Unable to initialize session reasoning state.");
+			}
 			if (initialServiceTier) {
 				sessionManager.appendServiceTierChange(initialServiceTier);
 			}
@@ -2335,6 +2338,7 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 		session = new AgentSession({
 			agent,
 			thinkingLevel,
+			requestedThinkingLevel,
 			sessionManager,
 			settings,
 			evalKernelOwnerId,

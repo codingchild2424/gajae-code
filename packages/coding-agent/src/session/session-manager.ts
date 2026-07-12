@@ -202,10 +202,45 @@ export function transferSessionMessageIdentity(source: AgentMessage[], target: A
 	}
 }
 
+/** A raw session reasoning selector; `inherit` deliberately remains distinct from an effective effort. */
+export type ReasoningSelector = "inherit" | "off" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max";
+
+function isReasoningSelector(value: unknown): value is ReasoningSelector {
+	return (
+		value === "inherit" ||
+		value === "off" ||
+		value === "minimal" ||
+		value === "low" ||
+		value === "medium" ||
+		value === "high" ||
+		value === "xhigh" ||
+		value === "max"
+	);
+}
+
 export interface ThinkingLevelChangeEntry extends SessionEntryBase {
 	type: "thinking_level_change";
+	/** Legacy effective effort, retained for backward-compatible resume. */
 	thinkingLevel?: string | null;
+	/** Explicit session intent, including durable `inherit`. */
+	requestedThinkingLevel?: ReasoningSelector;
+	/** Explicit current-session thinking display override. */
+	hideThinkingBlock?: boolean;
 }
+
+export interface AppendReasoningStateAtomicInput {
+	requestedThinkingLevel: ReasoningSelector;
+	effectiveThinkingLevel?: ReasoningSelector;
+	hideThinkingBlock?: boolean;
+}
+
+export type SessionReasoningCommitResult =
+	| { kind: "committed"; entryId: string }
+	| { kind: "not_committed"; reason: "prior_persist" | "close_retryable" | "prepare" | "replace" }
+	| {
+			kind: "durability_uncertain";
+			reason: "close_unknown" | "replace_restore_unknown" | "resident_publication";
+	  };
 
 export interface ModelChangeEntry extends SessionEntryBase {
 	type: "model_change";
@@ -369,6 +404,8 @@ export interface SessionTreeNode {
 export interface SessionContext {
 	messages: AgentMessage[];
 	thinkingLevel?: string;
+	requestedThinkingLevel?: ReasoningSelector;
+	hideThinkingBlock?: boolean;
 	serviceTier?: ServiceTier;
 	/** Model roles: { default: "provider/modelId", small: "provider/modelId", ... } */
 	models: Record<string, string>;
@@ -827,6 +864,8 @@ export function buildSessionContext(
 
 	// Extract settings and find compaction
 	let thinkingLevel: string | undefined = "off";
+	let requestedThinkingLevel: ReasoningSelector | undefined;
+	let hideThinkingBlock: boolean | undefined;
 	let serviceTier: ServiceTier | undefined;
 	const models: Record<string, string> = {};
 	let compaction: CompactionEntry | null = null;
@@ -849,7 +888,20 @@ export function buildSessionContext(
 
 	for (const entry of path) {
 		if (entry.type === "thinking_level_change") {
-			thinkingLevel = entry.thinkingLevel ?? "off";
+			thinkingLevel =
+				entry.thinkingLevel === null && entry.requestedThinkingLevel !== undefined
+					? undefined
+					: (entry.thinkingLevel ?? "off");
+			if (entry.requestedThinkingLevel !== undefined) {
+				requestedThinkingLevel = entry.requestedThinkingLevel;
+			} else if (entry.thinkingLevel === null) {
+				requestedThinkingLevel = "off";
+			} else if (isReasoningSelector(entry.thinkingLevel)) {
+				requestedThinkingLevel = entry.thinkingLevel;
+			}
+			if (entry.hideThinkingBlock !== undefined) {
+				hideThinkingBlock = entry.hideThinkingBlock;
+			}
 		} else if (entry.type === "model_change") {
 			// New format: { model: "provider/id", role?: string }
 			if (entry.model) {
@@ -994,6 +1046,8 @@ export function buildSessionContext(
 	return {
 		messages,
 		thinkingLevel,
+		requestedThinkingLevel,
+		hideThinkingBlock,
 		serviceTier,
 		models,
 		injectedTtsrRules,
@@ -1269,9 +1323,11 @@ function hasStrictSessionSchema(entries: FileEntry[]): boolean {
 				break;
 			case "thinking_level_change":
 				if (
-					value.thinkingLevel !== undefined &&
-					value.thinkingLevel !== null &&
-					typeof value.thinkingLevel !== "string"
+					(value.thinkingLevel !== undefined &&
+						value.thinkingLevel !== null &&
+						typeof value.thinkingLevel !== "string") ||
+					(value.requestedThinkingLevel !== undefined && !isReasoningSelector(value.requestedThinkingLevel)) ||
+					(value.hideThinkingBlock !== undefined && typeof value.hideThinkingBlock !== "boolean")
 				)
 					return false;
 				break;
@@ -2645,6 +2701,16 @@ class NdjsonFileWriter {
 		}
 	}
 
+	writeSerializedSync(line: string): void {
+		if (this.#closed || this.#closing) throw new Error("Writer closed");
+		if (this.#error) throw this.#error;
+		try {
+			this.#writer.writeLineSync(`${line}\n`);
+		} catch (err) {
+			throw this.#recordError(err);
+		}
+	}
+
 	/** Flush all buffered data to disk. Waits for all queued writes. */
 	async flush(): Promise<void> {
 		if (this.#closed) return;
@@ -3136,6 +3202,22 @@ interface SessionManagerStateSnapshot {
 	materializedFileEntries: FileEntry[];
 }
 
+interface PreparedReasoningState {
+	entryId: string;
+	fileEntries: FileEntry[];
+	persistedLines: string[];
+	byId: Map<string, SessionEntry>;
+	leafId: string;
+}
+
+export interface SessionReasoningAtomicTestHooks {
+	beforePublication?(): void;
+}
+
+class SessionAtomicReplaceRestoreUnknownError extends Error {
+	override readonly name = "SessionAtomicReplaceRestoreUnknownError";
+}
+
 export class SessionManager {
 	#sessionId: string = "";
 	/** True once a lifecycle pre-allocated id has been adopted (consume-once). */
@@ -3163,6 +3245,8 @@ export class SessionManager {
 	#persistChain: Promise<void> = Promise.resolve();
 	#persistError: Error | undefined;
 	#persistErrorReported = false;
+	#reasoningAtomicUncertainty: "close_unknown" | "replace_restore_unknown" | "resident_publication" | undefined;
+	#reasoningAtomicTestHooks: SessionReasoningAtomicTestHooks | undefined;
 	#artifactManager: ArtifactManager | null = null;
 	#artifactManagerSessionFile: string | null = null;
 	// When set, take precedence over the lazily-derived per-session manager.
@@ -3292,6 +3376,11 @@ export class SessionManager {
 		};
 	}
 
+	/** Test-only deterministic instrumentation for post-replace publication failure coverage. */
+	setReasoningAtomicTestHooksForTests(hooks: SessionReasoningAtomicTestHooks | undefined): void {
+		this.#reasoningAtomicTestHooks = hooks;
+	}
+
 	#disposeResidentTextBlobStore(): void {
 		if (this.#residentTextBlobStore instanceof EphemeralBlobStore) {
 			this.#residentTextBlobStore.dispose();
@@ -3346,6 +3435,7 @@ export class SessionManager {
 		this.#persistWriterPath = undefined;
 		this.#persistChain = Promise.resolve();
 		this.#persistError = undefined;
+		this.#reasoningAtomicUncertainty = undefined;
 		this.#persistErrorReported = false;
 		this.#artifactManager = null;
 		this.#artifactManagerSessionFile = null;
@@ -3393,6 +3483,7 @@ export class SessionManager {
 	async setSessionFile(sessionFile: string): Promise<void> {
 		await this.#closePersistWriter();
 		this.#persistError = undefined;
+		this.#reasoningAtomicUncertainty = undefined;
 		this.#persistErrorReported = false;
 		this.#sessionFile = path.resolve(sessionFile);
 		writeTerminalBreadcrumb(this.cwd, this.#sessionFile);
@@ -3466,6 +3557,7 @@ export class SessionManager {
 		await this.#closePersistWriter();
 		this.#persistChain = Promise.resolve();
 		this.#persistError = undefined;
+		this.#reasoningAtomicUncertainty = undefined;
 		this.#persistErrorReported = false;
 
 		// Create new session ID and header
@@ -3523,6 +3615,7 @@ export class SessionManager {
 			await this.#closePersistWriter();
 			this.#persistChain = Promise.resolve();
 			this.#persistError = undefined;
+			this.#reasoningAtomicUncertainty = undefined;
 			this.#persistErrorReported = false;
 
 			const oldSessionFile = this.#sessionFile;
@@ -3632,6 +3725,7 @@ export class SessionManager {
 	#newSessionSync(options?: NewSessionOptions): string | undefined {
 		this.#persistChain = Promise.resolve();
 		this.#persistError = undefined;
+		this.#reasoningAtomicUncertainty = undefined;
 		this.#persistErrorReported = false;
 		// Adopt a lifecycle pre-allocated id exactly once (the initial session of a
 		// /session_create child); later new-session paths (/new, fork, branch) get
@@ -3773,6 +3867,170 @@ export class SessionManager {
 		this.#persistWriterPath = undefined;
 	}
 
+	#quarantineReasoningPersistence(reason: "close_unknown" | "replace_restore_unknown" | "resident_publication"): void {
+		this.#reasoningAtomicUncertainty ??= reason;
+		if (!this.#persistError) {
+			this.#persistError = new Error("Session reasoning persistence outcome uncertain");
+		}
+	}
+
+	#priorReasoningCommitResult(): SessionReasoningCommitResult {
+		if (this.#reasoningAtomicUncertainty) {
+			return { kind: "durability_uncertain", reason: this.#reasoningAtomicUncertainty };
+		}
+		if (this.#persistError instanceof SessionAtomicReplaceRestoreUnknownError) {
+			this.#quarantineReasoningPersistence("replace_restore_unknown");
+			return { kind: "durability_uncertain", reason: "replace_restore_unknown" };
+		}
+		if (this.#persistWriter?.getCloseState() === "close_unknown") {
+			this.#persistWriter = undefined;
+			this.#persistWriterPath = undefined;
+			this.#quarantineReasoningPersistence("close_unknown");
+			return { kind: "durability_uncertain", reason: "close_unknown" };
+		}
+		return { kind: "not_committed", reason: "prior_persist" };
+	}
+
+	async #closePersistWriterForReasoningCommit(): Promise<"closed" | "close_retryable" | "close_unknown"> {
+		const writer = this.#persistWriter;
+		if (!writer) return "closed";
+		try {
+			await this.#closePersistWriterInternal();
+			return "closed";
+		} catch {
+			const outcome = this.#closeOutcomeFromWriter(writer);
+			if (outcome.kind === "close_failed_retryable") return "close_retryable";
+			this.#persistWriter = undefined;
+			this.#persistWriterPath = undefined;
+			this.#quarantineReasoningPersistence("close_unknown");
+			return "close_unknown";
+		}
+	}
+
+	#closePersistWriterSyncForReasoningCommit(): "closed" | "close_retryable" | "close_unknown" {
+		const writer = this.#persistWriter;
+		if (!writer) return "closed";
+		try {
+			this.#closePersistWriterInternalSync();
+			return "closed";
+		} catch {
+			const outcome = this.#closeOutcomeFromWriter(writer);
+			if (outcome.kind === "close_failed_retryable") return "close_retryable";
+			this.#persistWriter = undefined;
+			this.#persistWriterPath = undefined;
+			this.#quarantineReasoningPersistence("close_unknown");
+			return "close_unknown";
+		}
+	}
+
+	#prepareReasoningState(input: AppendReasoningStateAtomicInput): PreparedReasoningState {
+		const entry: ThinkingLevelChangeEntry = {
+			type: "thinking_level_change",
+			id: generateId(this.#byId),
+			parentId: this.#leafId,
+			timestamp: new Date().toISOString(),
+			thinkingLevel: input.effectiveThinkingLevel ?? null,
+			requestedThinkingLevel: input.requestedThinkingLevel,
+			hideThinkingBlock: input.hideThinkingBlock,
+		};
+		const normalizedEntry = normalizeSessionEntryForStorage(entry);
+		const residentEntry = prepareEntryForResidentSync(
+			normalizedEntry,
+			this.#residentBlobStores(),
+		) as ThinkingLevelChangeEntry;
+		const fileEntries = [...this.#fileEntries, residentEntry];
+		const persistedEntries = materializeResidentEntriesForPersistenceSync(
+			fileEntries,
+			this.#residentBlobStores(),
+		).map(candidate => prepareEntryForPersistenceSync(candidate, this.#blobStore));
+		const persistedLines = persistedEntries.map(candidate => JSON.stringify(candidate));
+		const byId = new Map(this.#byId);
+		byId.set(residentEntry.id, residentEntry);
+		return { entryId: residentEntry.id, fileEntries, persistedLines, byId, leafId: residentEntry.id };
+	}
+
+	#publishPreparedReasoningState(prepared: PreparedReasoningState): void {
+		this.#reasoningAtomicTestHooks?.beforePublication?.();
+		this.#fileEntries = prepared.fileEntries;
+		this.#byId = prepared.byId;
+		this.#leafId = prepared.leafId;
+		this.#needsFullRewriteOnNextPersist = false;
+		this.#flushed = true;
+		this.#ensuredOnDisk = true;
+		this.#bumpEntryRevision();
+		this.#leafRevision++;
+	}
+
+	async #appendReasoningStateAtomicInPersistTask(
+		input: AppendReasoningStateAtomicInput,
+	): Promise<SessionReasoningCommitResult> {
+		if (this.#persistError) return this.#priorReasoningCommitResult();
+
+		const closeOutcome = await this.#closePersistWriterForReasoningCommit();
+		if (closeOutcome === "close_retryable") return { kind: "not_committed", reason: "close_retryable" };
+		if (closeOutcome === "close_unknown") return { kind: "durability_uncertain", reason: "close_unknown" };
+
+		for (let attempt = 0; attempt < 3; attempt++) {
+			const baseRevision = this.#entryRevision;
+			const baseLeafRevision = this.#leafRevision;
+			let prepared: PreparedReasoningState;
+			try {
+				prepared = this.#prepareReasoningState(input);
+			} catch {
+				return { kind: "not_committed", reason: "prepare" };
+			}
+			if (this.#entryRevision !== baseRevision || this.#leafRevision !== baseLeafRevision) {
+				const retryCloseOutcome = this.#closePersistWriterSyncForReasoningCommit();
+				if (retryCloseOutcome === "close_retryable") return { kind: "not_committed", reason: "close_retryable" };
+				if (retryCloseOutcome === "close_unknown") {
+					return { kind: "durability_uncertain", reason: "close_unknown" };
+				}
+				continue;
+			}
+			try {
+				this.#writeSerializedEntriesAtomicallySync(prepared.persistedLines);
+			} catch (error) {
+				if (error instanceof SessionAtomicReplaceRestoreUnknownError) {
+					this.#quarantineReasoningPersistence("replace_restore_unknown");
+					return { kind: "durability_uncertain", reason: "replace_restore_unknown" };
+				}
+				return { kind: "not_committed", reason: "replace" };
+			}
+			if (this.#entryRevision !== baseRevision || this.#leafRevision !== baseLeafRevision) {
+				this.#quarantineReasoningPersistence("resident_publication");
+				return { kind: "durability_uncertain", reason: "resident_publication" };
+			}
+			try {
+				this.#publishPreparedReasoningState(prepared);
+			} catch {
+				this.#quarantineReasoningPersistence("resident_publication");
+				return { kind: "durability_uncertain", reason: "resident_publication" };
+			}
+			return { kind: "committed", entryId: prepared.entryId };
+		}
+		return { kind: "not_committed", reason: "prepare" };
+	}
+
+	/**
+	 * Atomically rewrites the current transcript with one reasoning-state entry.
+	 * It uses the existing synchronous replace path and introduces no fsync or
+	 * power-loss durability guarantee beyond that path's established semantics.
+	 */
+	async appendReasoningStateAtomic(input: AppendReasoningStateAtomicInput): Promise<SessionReasoningCommitResult> {
+		let result: SessionReasoningCommitResult = { kind: "not_committed", reason: "prior_persist" };
+		try {
+			await this.#queuePersistTask(
+				async () => {
+					result = await this.#appendReasoningStateAtomicInPersistTask(input);
+				},
+				{ ignoreError: true },
+			);
+		} catch {
+			return this.#priorReasoningCommitResult();
+		}
+		return result;
+	}
+
 	async #closePersistWriter(): Promise<void> {
 		await this.#queuePersistTask(
 			async () => {
@@ -3810,7 +4068,7 @@ export class SessionManager {
 				this.storage.renameSync(backupPath, targetPath);
 			} catch (rollbackErr) {
 				const rollbackError = toError(rollbackErr);
-				throw new Error(
+				throw new SessionAtomicReplaceRestoreUnknownError(
 					`Failed to replace session file after EPERM (original: ${originalError.message}; retry: ${replaceError.message}); rollback from ${backupPath} also failed: ${rollbackError.message}`,
 					{ cause: originalError },
 				);
@@ -3853,7 +4111,7 @@ export class SessionManager {
 				await this.storage.rename(backupPath, targetPath);
 			} catch (rollbackErr) {
 				const rollbackError = toError(rollbackErr);
-				throw new Error(
+				throw new SessionAtomicReplaceRestoreUnknownError(
 					`Failed to replace session file after EPERM (original: ${originalError.message}; retry: ${replaceError.message}); rollback from ${backupPath} also failed: ${rollbackError.message}`,
 					{ cause: originalError },
 				);
@@ -3896,22 +4154,18 @@ export class SessionManager {
 		}
 	}
 
-	#writeEntriesAtomicallySync(entries: FileEntry[]): void {
+	#writeSerializedEntriesAtomicallySync(lines: string[]): void {
 		if (!this.#sessionFile) return;
 		const dir = path.resolve(this.#sessionFile, "..");
 		const tempPath = path.join(dir, `.${path.basename(this.#sessionFile)}.${Snowflake.next()}.tmp`);
 		const writer = new NdjsonFileWriter(this.storage, tempPath, { flags: "w" });
 		try {
-			for (const entry of entries) {
-				writer.writeSync(entry);
+			for (const line of lines) {
+				writer.writeSerializedSync(line);
 			}
 			writer.closeSync();
 			this.#replaceSessionFileSync(tempPath, this.#sessionFile);
 		} catch (err) {
-			// closeSync is now truthful and may throw; wrap the best-effort cleanup so
-			// the original error (write/close failure) is the one surfaced, not the
-			// cleanup failure. The rename above was already skipped because closeSync
-			// threw before it.
 			try {
 				writer.closeSync();
 			} catch {
@@ -3920,6 +4174,10 @@ export class SessionManager {
 			void this.storage.unlink(tempPath).catch(() => {});
 			throw toError(err);
 		}
+	}
+
+	#writeEntriesAtomicallySync(entries: FileEntry[]): void {
+		this.#writeSerializedEntriesAtomicallySync(entries.map(entry => JSON.stringify(entry)));
 	}
 	async #writeEntriesAtomically(entries: FileEntry[]): Promise<void> {
 		if (!this.#sessionFile) return;
@@ -4357,6 +4615,7 @@ export class SessionManager {
 	}
 
 	#appendEntry(entry: SessionEntry): void {
+		if (this.#persistError) throw this.#persistError;
 		const normalizedEntry = normalizeSessionEntryForStorage(entry);
 		const residentEntry = prepareEntryForResidentSync(normalizedEntry, this.#residentBlobStores()) as SessionEntry;
 		this.#fileEntries.push(residentEntry);

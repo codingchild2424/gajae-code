@@ -73,9 +73,22 @@ export interface FetchSnapshotOptions {
 	signal?: AbortSignal;
 }
 
+/** Query options for aggregate broker usage. Omit `logMode` for default broker logging. */
+export interface FetchUsageOptions {
+	/** Fetch only these exact provider ids. An empty list requests no providers. */
+	providers?: readonly string[];
+	/** Suppress broker/provider detail logs for secret-safe control surfaces. */
+	logMode?: "silent";
+	signal?: AbortSignal;
+}
+
 export type FetchSnapshotResult =
 	| { status: 200; snapshot: SnapshotResponse; generation: number }
 	| { status: 304; generation: number };
+
+function isAbortSignal(value: FetchUsageOptions | AbortSignal): value is AbortSignal {
+	return "aborted" in value && "addEventListener" in value;
+}
 
 function parseGenerationTag(header: string | null): number | undefined {
 	if (!header) return undefined;
@@ -227,12 +240,21 @@ export class AuthBrokerClient {
 		}
 	}
 
-	fetchUsage(signal?: AbortSignal): Promise<UsageResponse> {
-		// Validates the envelope (`generatedAt`, `reports[].provider`, `limits`,
-		// `metadata`) but leaves provider-specific extension fields permissive so
-		// the broker can ship new shapes ahead of the client. `raw` is accepted
-		// but normally stripped by the broker before send.
-		return this.#request("GET", "/v1/usage", { schema: usageResponseSchema, signal }) as Promise<UsageResponse>;
+	fetchUsage(signal?: AbortSignal): Promise<UsageResponse>;
+	fetchUsage(options?: FetchUsageOptions): Promise<UsageResponse>;
+	fetchUsage(options: FetchUsageOptions | AbortSignal = {}): Promise<UsageResponse> {
+		const resolved = isAbortSignal(options) ? { signal: options } : options;
+		const query = new URLSearchParams();
+		if (resolved.providers !== undefined) {
+			if (resolved.providers.length === 0) query.append("provider", "");
+			for (const provider of resolved.providers) query.append("provider", provider);
+		}
+		if (resolved.logMode === "silent") query.set("logMode", "silent");
+		const path = `/v1/usage${query.size > 0 ? `?${query.toString()}` : ""}`;
+		return this.#request("GET", path, {
+			schema: usageResponseSchema,
+			signal: resolved.signal,
+		}) as Promise<UsageResponse>;
 	}
 
 	async refreshCredential(id: number, signal?: AbortSignal): Promise<CredentialRefreshResponse> {

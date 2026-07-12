@@ -165,6 +165,7 @@ describe("AuthStorage usage cache: last-good failure fallback", () => {
 
 	it("suppresses provider and account details for secret-safe callers", async () => {
 		storage.close();
+		store = makeStore([oauthRow(1, "a@example.com"), oauthRow(2, "b@example.com")]);
 		const debug = vi.fn();
 		const warn = vi.fn();
 		storage = new AuthStorage(store, {

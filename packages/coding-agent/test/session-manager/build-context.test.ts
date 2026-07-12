@@ -138,6 +138,25 @@ describe("buildSessionContext", () => {
 			expect(ctx.messages).toHaveLength(2);
 		});
 
+		it("tracks requested selector and display override independently from the effective legacy level", () => {
+			const entries: SessionEntry[] = [
+				msg("1", null, "user", "hello"),
+				{
+					type: "thinking_level_change",
+					id: "2",
+					parentId: "1",
+					timestamp: "2025-01-01T00:00:00Z",
+					thinkingLevel: "high",
+					requestedThinkingLevel: "inherit",
+					hideThinkingBlock: true,
+				},
+			];
+			const ctx = buildSessionContext(entries);
+			expect(ctx.thinkingLevel).toBe("high");
+			expect(ctx.requestedThinkingLevel).toBe("inherit");
+			expect(ctx.hideThinkingBlock).toBe(true);
+		});
+
 		it("tracks model from assistant message", () => {
 			const entries: SessionEntry[] = [msg("1", null, "user", "hello"), msg("2", "1", "assistant", "hi")];
 			const ctx = buildSessionContext(entries);

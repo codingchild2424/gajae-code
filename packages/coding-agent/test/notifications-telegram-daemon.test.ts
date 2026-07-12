@@ -16,6 +16,8 @@ import {
 	DAEMON_VERSION,
 	daemonPaths,
 	ensureTelegramDaemonRunning,
+	MODEL_CHOICES_CAPABILITY,
+	NOTIFICATION_PROTOCOL_VERSION,
 	registerNotificationRoot,
 	releaseDaemonOwnership,
 	renewDaemonHeartbeat,
@@ -234,6 +236,72 @@ class FailingCallbackAckBotApi extends FakeBotApi {
 		}
 		return super.call(method, body);
 	}
+}
+
+let nextModelMenuUpdateId = 50_000;
+
+async function renderOwnedModelMenu(args: {
+	daemon: TelegramNotificationDaemon;
+	session: Parameters<TelegramNotificationDaemon["handleSessionMessage"]>[0];
+	bot: FakeBotApi;
+	sessionId?: string;
+	choices: Array<{ selector: string; label: string }>;
+	status?: "ok" | "error";
+	message?: string;
+}): Promise<{
+	menuCall: { method: string; body: any } | undefined;
+	threadId: number;
+	messageId: number | undefined;
+	callbackMessage: { chat: { id: number }; message_id?: number; message_thread_id: number };
+}> {
+	const sessionId = args.sessionId ?? args.session.logicalSessionId ?? args.session.sessionId;
+	let threadId = args.bot.calls.find(call => call.method === "sendMessage" && call.body.message_thread_id)?.body
+		.message_thread_id as number | undefined;
+	if (threadId === undefined) {
+		await args.daemon.handleSessionMessage(args.session, {
+			type: "identity_header",
+			sessionId,
+			repo: "repo",
+			branch: "branch",
+		});
+		threadId = args.bot.calls.find(call => call.method === "sendMessage" && call.body.message_thread_id)!.body
+			.message_thread_id as number;
+	}
+	const ws = args.session.ws as unknown as FakeWs;
+	const sentStart = ws.sent.length;
+	const updateId = nextModelMenuUpdateId++;
+	await args.daemon.handleTelegramUpdate({
+		update_id: updateId,
+		message: { chat: { id: 42 }, message_thread_id: threadId, text: "/model", message_id: updateId },
+	});
+	const request = JSON.parse(ws.sent.at(-1)!);
+	expect(request).toMatchObject({
+		type: "control_command",
+		sessionId,
+		requestId: `tg:model:list:${updateId}`,
+		command: { name: "model", action: "list" },
+	});
+	await args.daemon.handleSessionMessage(args.session, {
+		type: "control_command_result",
+		sessionId,
+		requestId: request.requestId,
+		status: args.status ?? "ok",
+		message: args.message ?? "Select a model.",
+		modelChoices: args.choices,
+	});
+	ws.sent.splice(sentStart);
+	const menuCall = args.bot.calls.filter(call => call.method === "sendMessage" && call.body.reply_markup).at(-1);
+	const messageId = menuCall === undefined ? undefined : args.bot.calls.indexOf(menuCall) + 1;
+	return {
+		menuCall,
+		threadId,
+		messageId,
+		callbackMessage: {
+			chat: { id: 42 },
+			...(messageId === undefined ? {} : { message_id: messageId }),
+			message_thread_id: threadId,
+		},
+	};
 }
 
 describe("telegram daemon", () => {
@@ -610,7 +678,7 @@ describe("telegram daemon", () => {
 		const s = setPrivateAgentDir(settings(agentDir), agentDir);
 		// Pre-upgrade daemon, still alive with a fresh heartbeat (so it is a fresh
 		// live owner that a version-only check would attach to).
-		writeLiveOwner(agentDir, { heartbeatAt: Date.now() });
+		writeLiveOwner(agentDir, { heartbeatAt: Date.now(), generation: 3 });
 		const paths = daemonPaths(agentDir);
 		const alive = new Set<number>([999, 4242]);
 		const signals: Array<[number, string]> = [];
@@ -646,6 +714,32 @@ describe("telegram daemon", () => {
 		expect(after.generation).toBe(DAEMON_GENERATION);
 		// The new session's root is persisted so the replacement daemon serves it.
 		expect(after.roots).toContain(path.join(cwd, ".gjc", "state"));
+	});
+
+	test("advertises the protocol-v4 model-choice capability in ClientHello", async () => {
+		FakeWs.instances = [];
+		const agentDir = tempAgentDir();
+		const s = setPrivateAgentDir(settings(agentDir), agentDir);
+		const cwd = path.join(agentDir, "repo");
+		await registerNotificationRoot({ settings: s, cwd, sessionId: "S" });
+		const endpointDir = path.join(cwd, ".gjc", "state", "notifications");
+		fs.mkdirSync(endpointDir, { recursive: true });
+		fs.writeFileSync(path.join(endpointDir, "S.json"), JSON.stringify({ url: "ws://live", token: "ts" }));
+		const daemon = new TelegramNotificationDaemon({
+			settings: s,
+			ownerId: "owner",
+			botToken: "tok",
+			chatId: "42",
+			botApi: new FakeBotApi(),
+			WebSocketImpl: FakeWs as any,
+		});
+		await daemon.scanRoots();
+		FakeWs.instances[0]!.dispatchEvent(new Event("open"));
+		expect(JSON.parse(FakeWs.instances[0]!.sent[0]!)).toEqual({
+			type: "hello",
+			protocolVersion: NOTIFICATION_PROTOCOL_VERSION,
+			capabilities: ["client_ping_pong", "ask_controls_v1", "ask_selected_ack_v1", MODEL_CHOICES_CAPABILITY],
+		});
 	});
 
 	test("#2028 ensureTelegramDaemonRunning reuses a current-generation live owner without a reload", async () => {
@@ -842,20 +936,18 @@ describe("telegram daemon", () => {
 			WebSocketImpl: FakeWs as any,
 		});
 		daemon.connectSession("S", "ws://s", "ts");
-		await daemon.handleSessionMessage(daemon.sessions.get("S")!, {
-			type: "control_command_result",
-			sessionId: "S",
-			requestId: "tg:8",
-			status: "ok",
-			message: "Select a model.",
-			modelChoices: [
+		const session = daemon.sessions.get("S")!;
+		const { menuCall } = await renderOwnedModelMenu({
+			daemon,
+			session,
+			bot,
+			choices: [
 				{ selector: "provider/gpt-5", label: "GPT\n5" },
 				{ selector: "provider/long", label: "x".repeat(100) },
 				{ selector: "provider/private", label: "https://private.example.invalid/model" },
 			],
 		});
-
-		const sent = bot.calls.find(call => call.method === "sendMessage")!.body;
+		const sent = menuCall!.body;
 		const buttons = sent.reply_markup.inline_keyboard.flat();
 		expect(buttons).toHaveLength(2);
 		expect(sent.message_thread_id).toBeDefined();
@@ -867,6 +959,49 @@ describe("telegram daemon", () => {
 			buttons.every((button: { callback_data: string }) => Buffer.byteLength(button.callback_data, "utf8") <= 64),
 		).toBe(true);
 		expect(buttons.every((button: { callback_data: string }) => button.callback_data.startsWith("m:"))).toBe(true);
+	});
+
+	test("a newer model request immediately invalidates the prior menu", async () => {
+		FakeWs.instances = [];
+		const agentDir = tempAgentDir();
+		const bot = new FakeBotApi();
+		const daemon = new TelegramNotificationDaemon({
+			settings: setPrivateAgentDir(settings(agentDir), agentDir),
+			ownerId: "owner",
+			botToken: "tok",
+			chatId: "42",
+			botApi: bot,
+			rich: { enabled: false },
+			WebSocketImpl: FakeWs as any,
+		});
+		daemon.connectSession("S", "ws://s", "ts");
+		const session = daemon.sessions.get("S")!;
+		const { menuCall, callbackMessage, threadId } = await renderOwnedModelMenu({
+			daemon,
+			session,
+			bot,
+			choices: [{ selector: "provider/old", label: "Old" }],
+		});
+		const alias = menuCall!.body.reply_markup.inline_keyboard[0][0].callback_data;
+		await daemon.handleTelegramUpdate({
+			update_id: 8_001,
+			message: { chat: { id: 42 }, message_thread_id: threadId, text: "/model", message_id: 8_001 },
+		});
+		await daemon.handleTelegramUpdate({
+			update_id: 8_002,
+			callback_query: { id: "stale-prior-menu", data: alias, message: callbackMessage },
+		});
+		const sent = FakeWs.instances[0]!.sent.map(frame => JSON.parse(frame));
+		expect(sent).toHaveLength(1);
+		expect(sent[0]).toMatchObject({ requestId: "tg:model:list:8001", command: { name: "model", action: "list" } });
+		expect(
+			bot.calls.some(
+				call =>
+					call.method === "answerCallbackQuery" &&
+					call.body.callback_query_id === "stale-prior-menu" &&
+					call.body.text === "Button is stale. Run /model again.",
+			),
+		).toBe(true);
 	});
 
 	test("model choice callbacks are chat-authorized and forward one session-bound control command", async () => {
@@ -883,20 +1018,18 @@ describe("telegram daemon", () => {
 			WebSocketImpl: FakeWs as any,
 		});
 		daemon.connectSession("S", "ws://s", "ts");
-		await daemon.handleSessionMessage(daemon.sessions.get("S")!, {
-			type: "control_command_result",
-			sessionId: "S",
-			requestId: "tg:8",
-			status: "ok",
-			message: "Select a model.",
-			modelChoices: [{ selector: "provider/gpt-5", label: "GPT 5" }],
+		const session = daemon.sessions.get("S")!;
+		const { menuCall, callbackMessage } = await renderOwnedModelMenu({
+			daemon,
+			session,
+			bot,
+			choices: [{ selector: "provider/gpt-5", label: "GPT 5" }],
 		});
-		const alias = bot.calls.find(call => call.method === "sendMessage")!.body.reply_markup.inline_keyboard[0][0]
-			.callback_data;
+		const alias = menuCall!.body.reply_markup.inline_keyboard[0][0].callback_data;
 
 		await daemon.handleTelegramUpdate({
 			update_id: 9,
-			callback_query: { id: "wrong", data: alias, message: { chat: { id: 99 } } },
+			callback_query: { id: "wrong", data: alias, message: { ...callbackMessage, chat: { id: 99 } } },
 		});
 		expect(FakeWs.instances[0]!.sent).toHaveLength(0);
 		expect(
@@ -910,19 +1043,137 @@ describe("telegram daemon", () => {
 
 		await daemon.handleTelegramUpdate({
 			update_id: 9,
-			callback_query: { id: "right", data: alias, message: { chat: { id: 42 } } },
+			callback_query: { id: "right", data: alias, message: callbackMessage },
 		});
-		expect(JSON.parse(FakeWs.instances[0]!.sent[0]!)).toEqual({
+		const forwarded = JSON.parse(FakeWs.instances[0]!.sent[0]!);
+		expect(forwarded).toMatchObject({
 			type: "control_command",
 			sessionId: "S",
 			token: "ts",
-			requestId: "tg:model:9",
 			updateId: 9,
+			threadId: String(callbackMessage.message_thread_id),
 			command: { name: "model", action: "set", selector: "provider/gpt-5" },
 		});
+		expect(forwarded.requestId).toMatch(/^tg:model:set:/);
 		expect(
 			bot.calls.some(call => call.method === "answerCallbackQuery" && call.body.callback_query_id === "right"),
 		).toBe(true);
+	});
+
+	test("copied model callback data cannot escape its Telegram message", async () => {
+		FakeWs.instances = [];
+		const agentDir = tempAgentDir();
+		const bot = new FakeBotApi();
+		const daemon = new TelegramNotificationDaemon({
+			settings: setPrivateAgentDir(settings(agentDir), agentDir),
+			ownerId: "owner",
+			botToken: "tok",
+			chatId: "42",
+			botApi: bot,
+			rich: { enabled: false },
+			WebSocketImpl: FakeWs as any,
+		});
+		daemon.connectSession("S", "ws://s", "ts");
+		const session = daemon.sessions.get("S")!;
+		const menu = await renderOwnedModelMenu({
+			daemon,
+			session,
+			bot,
+			choices: [{ selector: "provider/gpt-5", label: "GPT 5" }],
+		});
+		const alias = menu.menuCall!.body.reply_markup.inline_keyboard[0][0].callback_data;
+
+		await daemon.handleTelegramUpdate({
+			update_id: 16,
+			callback_query: {
+				id: "copied",
+				data: alias,
+				message: { ...menu.callbackMessage, message_id: menu.messageId! + 1 },
+			},
+		});
+
+		expect(FakeWs.instances[0]!.sent).toHaveLength(0);
+		expect(
+			bot.calls.some(
+				call => call.method === "answerCallbackQuery" && call.body.text === "Button is stale. Run /model again.",
+			),
+		).toBe(true);
+	});
+
+	test("claiming one model button terminates every sibling choice", async () => {
+		FakeWs.instances = [];
+		const agentDir = tempAgentDir();
+		const bot = new FakeBotApi();
+		const daemon = new TelegramNotificationDaemon({
+			settings: setPrivateAgentDir(settings(agentDir), agentDir),
+			ownerId: "owner",
+			botToken: "tok",
+			chatId: "42",
+			botApi: bot,
+			rich: { enabled: false },
+			WebSocketImpl: FakeWs as any,
+		});
+		daemon.connectSession("S", "ws://s", "ts");
+		const session = daemon.sessions.get("S")!;
+		const menu = await renderOwnedModelMenu({
+			daemon,
+			session,
+			bot,
+			choices: [
+				{ selector: "provider/one", label: "One" },
+				{ selector: "provider/two", label: "Two" },
+			],
+		});
+		const aliases = menu
+			.menuCall!.body.reply_markup.inline_keyboard.flat()
+			.map((button: { callback_data: string }) => button.callback_data);
+
+		await daemon.handleTelegramUpdate({
+			update_id: 17,
+			callback_query: { id: "first", data: aliases[0], message: menu.callbackMessage },
+		});
+		await daemon.handleTelegramUpdate({
+			update_id: 18,
+			callback_query: { id: "sibling", data: aliases[1], message: menu.callbackMessage },
+		});
+
+		expect(FakeWs.instances[0]!.sent).toHaveLength(1);
+		expect(
+			bot.calls.some(
+				call => call.method === "answerCallbackQuery" && call.body.text === "Button is stale. Run /model again.",
+			),
+		).toBe(true);
+	});
+
+	test("late unowned model results are discarded before generic rendering", async () => {
+		FakeWs.instances = [];
+		const agentDir = tempAgentDir();
+		const bot = new FakeBotApi();
+		const daemon = new TelegramNotificationDaemon({
+			settings: setPrivateAgentDir(settings(agentDir), agentDir),
+			ownerId: "owner",
+			botToken: "tok",
+			chatId: "42",
+			botApi: bot,
+			rich: { enabled: false },
+			WebSocketImpl: FakeWs as any,
+		});
+		daemon.connectSession("S", "ws://s", "ts");
+		const session = daemon.sessions.get("S")!;
+		const before = bot.calls.length;
+
+		for (const requestId of ["tg:model:list:orphan", "tg:model:set:orphan:claim"]) {
+			await daemon.handleSessionMessage(session, {
+				type: "control_command_result",
+				sessionId: "S",
+				requestId,
+				status: "ok",
+				message: "late result",
+				modelChoices: [{ selector: "provider/gpt-5", label: "GPT 5" }],
+			});
+		}
+
+		expect(bot.calls).toHaveLength(before);
 	});
 
 	test("model aliases cannot cross a same-socket logical-session rekey", async () => {
@@ -940,23 +1191,20 @@ describe("telegram daemon", () => {
 		});
 		daemon.connectSession("transport", "ws://transport", "tt");
 		const session = daemon.sessions.get("transport")!;
-		await daemon.handleSessionMessage(session, {
-			type: "control_command_result",
+		const oldMenu = await renderOwnedModelMenu({
+			daemon,
+			session,
+			bot,
 			sessionId: "old-logical",
-			requestId: "tg:model:old",
-			status: "ok",
-			message: "Select a model.",
-			modelChoices: [{ selector: "provider/old", label: "Old" }],
+			choices: [{ selector: "provider/old", label: "Old" }],
 		});
-		const staleAlias = bot.calls.find(call => call.method === "sendMessage" && call.body.reply_markup)!.body
-			.reply_markup.inline_keyboard[0][0].callback_data;
+		const staleAlias = oldMenu.menuCall!.body.reply_markup.inline_keyboard[0][0].callback_data;
 
 		await daemon.handleSessionMessage(session, {
 			type: "config_update",
 			sessionId: "new-logical",
 		});
-		const threadId = bot.calls.find(call => call.method === "sendMessage" && call.body.reply_markup)!.body
-			.message_thread_id;
+		const threadId = oldMenu.threadId;
 		await daemon.handleTelegramUpdate({
 			update_id: 19,
 			message: { chat: { id: 42 }, message_thread_id: threadId, text: "/usage", message_id: 19 },
@@ -969,7 +1217,7 @@ describe("telegram daemon", () => {
 		FakeWs.instances[0]!.sent = [];
 		await daemon.handleTelegramUpdate({
 			update_id: 20,
-			callback_query: { id: "old-menu", data: staleAlias, message: { chat: { id: 42 } } },
+			callback_query: { id: "old-menu", data: staleAlias, message: oldMenu.callbackMessage },
 		});
 		expect(FakeWs.instances[0]!.sent).toHaveLength(0);
 		expect(
@@ -978,19 +1226,17 @@ describe("telegram daemon", () => {
 			),
 		).toBe(true);
 
-		await daemon.handleSessionMessage(session, {
-			type: "control_command_result",
+		const freshMenu = await renderOwnedModelMenu({
+			daemon,
+			session,
+			bot,
 			sessionId: "new-logical",
-			requestId: "tg:model:new",
-			status: "ok",
-			message: "Select a model.",
-			modelChoices: [{ selector: "provider/new", label: "New" }],
+			choices: [{ selector: "provider/new", label: "New" }],
 		});
-		const freshAlias = bot.calls.filter(call => call.method === "sendMessage" && call.body.reply_markup).at(-1)!.body
-			.reply_markup.inline_keyboard[0][0].callback_data;
+		const freshAlias = freshMenu.menuCall!.body.reply_markup.inline_keyboard[0][0].callback_data;
 		await daemon.handleTelegramUpdate({
 			update_id: 21,
-			callback_query: { id: "new-menu", data: freshAlias, message: { chat: { id: 42 } } },
+			callback_query: { id: "new-menu", data: freshAlias, message: freshMenu.callbackMessage },
 		});
 		expect(JSON.parse(FakeWs.instances[0]!.sent[0]!)).toMatchObject({
 			type: "control_command",
@@ -1015,20 +1261,18 @@ describe("telegram daemon", () => {
 			WebSocketImpl: FakeWs as any,
 		});
 		daemon.connectSession("S", "ws://s", "ts");
-		await daemon.handleSessionMessage(daemon.sessions.get("S")!, {
-			type: "control_command_result",
-			sessionId: "S",
-			requestId: "tg:model:ttl",
-			status: "ok",
-			message: "Select a model.",
-			modelChoices: [{ selector: "provider/gpt-5", label: "GPT 5" }],
+		const session = daemon.sessions.get("S")!;
+		const menu = await renderOwnedModelMenu({
+			daemon,
+			session,
+			bot,
+			choices: [{ selector: "provider/gpt-5", label: "GPT 5" }],
 		});
-		const alias = bot.calls.find(call => call.method === "sendMessage" && call.body.reply_markup)!.body.reply_markup
-			.inline_keyboard[0][0].callback_data;
+		const alias = menu.menuCall!.body.reply_markup.inline_keyboard[0][0].callback_data;
 		now = 10 * 60 * 1_000;
 		await daemon.handleTelegramUpdate({
 			update_id: 22,
-			callback_query: { id: "expired", data: alias, message: { chat: { id: 42 } } },
+			callback_query: { id: "expired", data: alias, message: menu.callbackMessage },
 		});
 		expect(FakeWs.instances[0]!.sent).toHaveLength(0);
 		expect(
@@ -1053,41 +1297,35 @@ describe("telegram daemon", () => {
 		});
 		daemon.connectSession("S", "ws://s", "ts");
 		const session = daemon.sessions.get("S")!;
-		await daemon.handleSessionMessage(session, {
-			type: "control_command_result",
-			sessionId: "S",
-			requestId: "tg:model:one",
-			status: "ok",
-			message: "Select a model.",
-			modelChoices: [
+		const oldMenu = await renderOwnedModelMenu({
+			daemon,
+			session,
+			bot,
+			choices: [
 				{ selector: "provider/old-one", label: "Old one" },
 				{ selector: "provider/old-two", label: "Old two" },
 			],
 		});
-		const oldAliases = bot.calls
-			.find(call => call.method === "sendMessage" && call.body.reply_markup)!
-			.body.reply_markup.inline_keyboard.flat()
+		const oldAliases = oldMenu
+			.menuCall!.body.reply_markup.inline_keyboard.flat()
 			.map((button: { callback_data: string }) => button.callback_data);
-		await daemon.handleSessionMessage(session, {
-			type: "control_command_result",
-			sessionId: "S",
-			requestId: "tg:model:two",
-			status: "ok",
-			message: "Select a model.",
-			modelChoices: [{ selector: "provider/fresh", label: "Fresh" }],
+		const freshMenu = await renderOwnedModelMenu({
+			daemon,
+			session,
+			bot,
+			choices: [{ selector: "provider/fresh", label: "Fresh" }],
 		});
-		const freshAlias = bot.calls.filter(call => call.method === "sendMessage" && call.body.reply_markup).at(-1)!.body
-			.reply_markup.inline_keyboard[0][0].callback_data;
+		const freshAlias = freshMenu.menuCall!.body.reply_markup.inline_keyboard[0][0].callback_data;
 		for (const [index, alias] of oldAliases.entries()) {
 			await daemon.handleTelegramUpdate({
 				update_id: 30 + index,
-				callback_query: { id: `old-${index}`, data: alias, message: { chat: { id: 42 } } },
+				callback_query: { id: `old-${index}`, data: alias, message: oldMenu.callbackMessage },
 			});
 		}
 		expect(FakeWs.instances[0]!.sent).toHaveLength(0);
 		await daemon.handleTelegramUpdate({
 			update_id: 32,
-			callback_query: { id: "fresh", data: freshAlias, message: { chat: { id: 42 } } },
+			callback_query: { id: "fresh", data: freshAlias, message: freshMenu.callbackMessage },
 		});
 		expect(JSON.parse(FakeWs.instances[0]!.sent[0]!)).toMatchObject({
 			command: { name: "model", action: "set", selector: "provider/fresh" },
@@ -1116,13 +1354,12 @@ describe("telegram daemon", () => {
 			WebSocketImpl: FakeWs as any,
 		});
 		daemon.connectSession("S", "ws://s", "ts");
-		await daemon.handleSessionMessage(daemon.sessions.get("S")!, {
-			type: "control_command_result",
-			sessionId: "S",
-			requestId: "tg:model:fallback",
-			status: "ok",
-			message: "Select a model.",
-			modelChoices: [{ selector: "provider/gpt-5", label: "GPT 5" }],
+		const session = daemon.sessions.get("S")!;
+		await renderOwnedModelMenu({
+			daemon,
+			session,
+			bot,
+			choices: [{ selector: "provider/gpt-5", label: "GPT 5" }],
 		});
 		const attemptedKeyboard = bot.calls.find(call => call.method === "sendMessage" && call.body.reply_markup)!;
 		const alias = attemptedKeyboard.body.reply_markup.inline_keyboard[0][0].callback_data;
@@ -1157,16 +1394,14 @@ describe("telegram daemon", () => {
 			WebSocketImpl: FakeWs as any,
 		});
 		first.connectSession("S", "ws://s", "ts");
-		await first.handleSessionMessage(first.sessions.get("S")!, {
-			type: "control_command_result",
-			sessionId: "S",
-			requestId: "tg:8",
-			status: "ok",
-			message: "Select a model.",
-			modelChoices: [{ selector: "provider/gpt-5", label: "GPT 5" }],
+		const firstSession = first.sessions.get("S")!;
+		const firstMenu = await renderOwnedModelMenu({
+			daemon: first,
+			session: firstSession,
+			bot: firstBot,
+			choices: [{ selector: "provider/gpt-5", label: "GPT 5" }],
 		});
-		const alias = firstBot.calls.find(call => call.method === "sendMessage")!.body.reply_markup.inline_keyboard[0][0]
-			.callback_data;
+		const alias = firstMenu.menuCall!.body.reply_markup.inline_keyboard[0][0].callback_data;
 
 		const secondBot = new FakeBotApi();
 		const secondAgentDir = tempAgentDir();
@@ -1182,7 +1417,7 @@ describe("telegram daemon", () => {
 		second.connectSession("S", "ws://s", "ts");
 		await second.handleTelegramUpdate({
 			update_id: 10,
-			callback_query: { id: "stale", data: alias, message: { chat: { id: 42 } } },
+			callback_query: { id: "stale", data: alias, message: firstMenu.callbackMessage },
 		});
 		expect(FakeWs.instances[1]!.sent).toHaveLength(0);
 		expect(
@@ -1206,20 +1441,18 @@ describe("telegram daemon", () => {
 			WebSocketImpl: FakeWs as any,
 		});
 		daemon.connectSession("S", "ws://s", "ts");
-		await daemon.handleSessionMessage(daemon.sessions.get("S")!, {
-			type: "control_command_result",
-			sessionId: "S",
-			requestId: "tg:8",
-			status: "ok",
-			message: "Select a model.",
-			modelChoices: [{ selector: "provider/gpt-5", label: "GPT 5" }],
+		const session = daemon.sessions.get("S")!;
+		const menu = await renderOwnedModelMenu({
+			daemon,
+			session,
+			bot,
+			choices: [{ selector: "provider/gpt-5", label: "GPT 5" }],
 		});
-		const alias = bot.calls.find(call => call.method === "sendMessage")!.body.reply_markup.inline_keyboard[0][0]
-			.callback_data;
+		const alias = menu.menuCall!.body.reply_markup.inline_keyboard[0][0].callback_data;
 		const callback = (updateId: number) =>
 			daemon.handleTelegramUpdate({
 				update_id: updateId,
-				callback_query: { id: `tap-${updateId}`, data: alias, message: { chat: { id: 42 } } },
+				callback_query: { id: `tap-${updateId}`, data: alias, message: menu.callbackMessage },
 			});
 
 		await callback(11);
@@ -1246,25 +1479,23 @@ describe("telegram daemon", () => {
 			WebSocketImpl: FakeWs as any,
 		});
 		daemon.connectSession("S", "ws://s", "ts");
-		await daemon.handleSessionMessage(daemon.sessions.get("S")!, {
-			type: "control_command_result",
-			sessionId: "S",
-			requestId: "tg:8",
-			status: "ok",
-			message: "Select a model.",
-			modelChoices: [{ selector: "provider/gpt-5", label: "GPT 5" }],
+		const session = daemon.sessions.get("S")!;
+		const menu = await renderOwnedModelMenu({
+			daemon,
+			session,
+			bot,
+			choices: [{ selector: "provider/gpt-5", label: "GPT 5" }],
 		});
-		const alias = bot.calls.find(call => call.method === "sendMessage")!.body.reply_markup.inline_keyboard[0][0]
-			.callback_data;
+		const alias = menu.menuCall!.body.reply_markup.inline_keyboard[0][0].callback_data;
 		FakeWs.instances[0]!.close();
 
 		await daemon.handleTelegramUpdate({
 			update_id: 13,
-			callback_query: { id: "closed", data: alias, message: { chat: { id: 42 } } },
+			callback_query: { id: "closed", data: alias, message: menu.callbackMessage },
 		});
 		await daemon.handleTelegramUpdate({
 			update_id: 14,
-			callback_query: { id: "duplicate", data: alias, message: { chat: { id: 42 } } },
+			callback_query: { id: "duplicate", data: alias, message: menu.callbackMessage },
 		});
 		expect(FakeWs.instances[0]!.sent).toHaveLength(0);
 		expect(
@@ -1294,16 +1525,15 @@ describe("telegram daemon", () => {
 			repo: "repo",
 			branch: "branch",
 		});
-		bot.calls = [];
-		await daemon.handleSessionMessage(daemon.sessions.get("S")!, {
-			type: "control_command_result",
-			sessionId: "S",
-			requestId: "tg:model:9",
+		await renderOwnedModelMenu({
+			daemon,
+			session: daemon.sessions.get("S")!,
+			bot,
 			status: "error",
 			message: "Model is unavailable.",
-			modelChoices: [{ selector: "provider/gpt-5", label: "GPT 5" }],
+			choices: [{ selector: "provider/gpt-5", label: "GPT 5" }],
 		});
-		const sent = bot.calls.find(call => call.method === "sendMessage")!.body;
+		const sent = bot.calls.filter(call => call.method === "sendMessage").at(-1)!.body;
 		expect(sent.text).toBe("❌ Model is unavailable.");
 		expect(sent.reply_markup).toBeUndefined();
 	});
@@ -1322,20 +1552,18 @@ describe("telegram daemon", () => {
 			WebSocketImpl: FakeWs as any,
 		});
 		daemon.connectSession("S", "ws://s", "ts");
-		await daemon.handleSessionMessage(daemon.sessions.get("S")!, {
-			type: "control_command_result",
-			sessionId: "S",
-			requestId: "tg:8",
-			status: "ok",
-			message: "Select a model.",
-			modelChoices: [{ selector: "provider/gpt-5", label: "GPT 5" }],
+		const session = daemon.sessions.get("S")!;
+		const menu = await renderOwnedModelMenu({
+			daemon,
+			session,
+			bot,
+			choices: [{ selector: "provider/gpt-5", label: "GPT 5" }],
 		});
-		const alias = bot.calls.find(call => call.method === "sendMessage")!.body.reply_markup.inline_keyboard[0][0]
-			.callback_data;
+		const alias = menu.menuCall!.body.reply_markup.inline_keyboard[0][0].callback_data;
 
 		await daemon.handleTelegramUpdate({
 			update_id: 15,
-			callback_query: { id: "ack-fails", data: alias, message: { chat: { id: 42 } } },
+			callback_query: { id: "ack-fails", data: alias, message: menu.callbackMessage },
 		});
 		expect(JSON.parse(FakeWs.instances[0]!.sent[0]!)).toMatchObject({
 			type: "control_command",

@@ -737,3 +737,59 @@ fn parse_reason(reason: Option<&str>) -> gjc_notifications::RejectReason {
 		_ => RejectReason::InvalidAnswer,
 	}
 }
+#[cfg(test)]
+mod tests {
+	use futures_util::StreamExt;
+	use serde_json::Value;
+	use tokio_tungstenite::connect_async;
+
+	use super::NotificationServer;
+
+	#[tokio::test]
+	async fn notifications_wrapper_broadcasts_protocol_v4_model_choices() {
+		let server =
+			NotificationServer::new("session".to_owned(), "secret".to_owned(), None, Some(false));
+		let endpoint = server.start().await.expect("wrapper starts");
+		let (mut socket, _) = connect_async(format!("{}/?token=secret", endpoint.url))
+			.await
+			.expect("client connects");
+
+		let hello: Value = serde_json::from_str(
+			&socket
+				.next()
+				.await
+				.expect("hello frame")
+				.expect("hello message")
+				.into_text()
+				.expect("hello text"),
+		)
+		.expect("hello json");
+		assert_eq!(hello["protocolVersion"], 4);
+		assert!(
+			hello["capabilities"]
+				.as_array()
+				.expect("capabilities")
+				.iter()
+				.any(|capability| capability == "model_choices_v1")
+		);
+
+		server
+			.push_frame(
+				r#"{"type":"control_command_result","sessionId":"session","requestId":"tg:model:list:1","status":"ok","message":"Select","modelChoices":[{"selector":"provider/model","label":"Model"}]}"#
+					.to_owned(),
+			)
+			.expect("wrapper accepts model choices");
+		let result: Value = serde_json::from_str(
+			&socket
+				.next()
+				.await
+				.expect("result frame")
+				.expect("result message")
+				.into_text()
+				.expect("result text"),
+		)
+		.expect("result json");
+		assert_eq!(result["modelChoices"][0]["selector"], "provider/model");
+		server.stop();
+	}
+}

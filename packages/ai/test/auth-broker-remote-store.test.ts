@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, test, vi } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
+import { logger } from "@gajae-code/utils";
 import {
 	AuthBrokerClient,
 	type AuthBrokerServerHandle,
@@ -11,6 +12,7 @@ import {
 	SqliteAuthCredentialStore,
 	startAuthBroker,
 } from "../src";
+import type { UsageReport } from "../src/usage";
 
 const ANTHROPIC_ENV = ["ANTHROPIC_API_KEY", "ANTHROPIC_OAUTH_TOKEN"] as const;
 const savedEnv: Partial<Record<(typeof ANTHROPIC_ENV)[number], string | undefined>> = {};
@@ -108,5 +110,55 @@ describe("RemoteAuthCredentialStore SSE integration", () => {
 		expect(disabled).toBe(true);
 		await waitUntil(() => remote!.snapshot.credentials.length === 1);
 		expect(remote!.snapshot.credentials[0].id).not.toBe(bId);
+	});
+
+	test("forwards provider filters and isolates silent/default usage caches", async () => {
+		const release = Promise.withResolvers<void>();
+		const usage = vi.spyOn(storage!, "fetchUsageReports").mockImplementation(async options => {
+			await release.promise;
+			const provider = options?.providers?.[0] ?? "anthropic";
+			const reports: UsageReport[] = [{ provider, fetchedAt: Date.now(), limits: [] }];
+			return reports;
+		});
+		remote = new RemoteAuthCredentialStore({
+			client: new AuthBrokerClient({ url: handle!.url, token }),
+			streamSnapshots: false,
+		});
+
+		const silentPending = remote.fetchUsageReports({ providers: ["anthropic"], logDetails: false });
+		const defaultPending = remote.fetchUsageReports({ providers: ["anthropic"] });
+		await waitUntil(() => usage.mock.calls.length === 2);
+		release.resolve();
+		const [silentFirst, defaultFirst] = await Promise.all([silentPending, defaultPending]);
+		const silentCached = await remote.fetchUsageReports({ providers: ["anthropic"], logDetails: false });
+		const defaultCached = await remote.fetchUsageReports({ providers: ["anthropic"] });
+
+		expect(silentFirst).toEqual(defaultFirst);
+		expect(silentCached).toEqual(silentFirst);
+		expect(defaultCached).toEqual(defaultFirst);
+		expect(usage).toHaveBeenCalledTimes(2);
+		expect(usage.mock.calls[0]?.[0]).toEqual(
+			expect.objectContaining({ providers: ["anthropic"], logDetails: false }),
+		);
+		expect(usage.mock.calls[1]?.[0]).toEqual(expect.objectContaining({ providers: ["anthropic"], logDetails: true }));
+	});
+
+	test("suppresses remote and server logger details for silent usage failures", async () => {
+		const error =
+			"error-sentinel provider-sentinel account-sentinel person-sentinel@example.test https://base-sentinel.example.test";
+		vi.spyOn(storage!, "fetchUsageReports").mockRejectedValue(new Error(error));
+		remote = new RemoteAuthCredentialStore({
+			client: new AuthBrokerClient({ url: handle!.url, token }),
+			streamSnapshots: false,
+		});
+		await waitUntil(() => remote!.snapshot.credentials.length === 1);
+		const info = vi.spyOn(logger, "info");
+		const warn = vi.spyOn(logger, "warn");
+
+		const reports = await remote.fetchUsageReports({ providers: ["provider-sentinel"], logDetails: false });
+
+		expect(reports).toBeNull();
+		expect(info).not.toHaveBeenCalled();
+		expect(warn).not.toHaveBeenCalled();
 	});
 });

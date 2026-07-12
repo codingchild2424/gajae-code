@@ -5,7 +5,7 @@ import type * as fs1 from "node:fs";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import type { ThinkingLevel } from "@gajae-code/agent-core";
-import type { ImageContent, Model, TextContent, UsageReport } from "@gajae-code/ai";
+import type { ImageContent, Model, TextContent } from "@gajae-code/ai";
 import type { KeyId } from "@gajae-code/tui";
 import { hasFsCode, isEacces, isEnoent, logger } from "@gajae-code/utils";
 import * as Zod from "zod/v4";
@@ -30,6 +30,7 @@ import type {
 	LoadExtensionsResult,
 	MessageRenderer,
 	RegisteredCommand,
+	SafeUsageSummary,
 	ToolDefinition,
 } from "./types";
 
@@ -114,6 +115,10 @@ export class ExtensionRuntime implements IExtensionRuntime {
 		throw new ExtensionRuntimeNotInitializedError();
 	}
 
+	cycleThinkingLevelForControl(): Promise<ThinkingLevel | undefined> {
+		throw new ExtensionRuntimeNotInitializedError();
+	}
+
 	setThinkingLevelForControl(): Promise<void> {
 		throw new ExtensionRuntimeNotInitializedError();
 	}
@@ -126,7 +131,7 @@ export class ExtensionRuntime implements IExtensionRuntime {
 		throw new ExtensionRuntimeNotInitializedError();
 	}
 
-	fetchUsageReportsForControl(): Promise<UsageReport[] | null> {
+	fetchUsageReportsForControl(): Promise<SafeUsageSummary | null> {
 		throw new ExtensionRuntimeNotInitializedError();
 	}
 
@@ -289,6 +294,10 @@ class ConcreteExtensionAPI implements ExtensionAPI, IExtensionRuntime {
 		return this.runtime.cycleThinkingLevel();
 	}
 
+	cycleThinkingLevelForControl(): Promise<ThinkingLevel | undefined> {
+		return this.runtime.cycleThinkingLevelForControl();
+	}
+
 	setThinkingLevelForControl(level: ThinkingLevel, persist: boolean): Promise<void> {
 		return this.runtime.setThinkingLevelForControl(level, persist);
 	}
@@ -301,7 +310,7 @@ class ConcreteExtensionAPI implements ExtensionAPI, IExtensionRuntime {
 		return this.runtime.setModelTemporaryForControl(model, expectedSessionId);
 	}
 
-	fetchUsageReportsForControl(): Promise<UsageReport[] | null> {
+	fetchUsageReportsForControl(): Promise<SafeUsageSummary | null> {
 		return this.runtime.fetchUsageReportsForControl();
 	}
 

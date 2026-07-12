@@ -31,7 +31,7 @@ function fakeCtx(overrides: Record<string, unknown> = {}) {
 }
 
 function fakeApi(initial: ThinkingLevel | undefined = ThinkingLevel.Off) {
-	let level = initial;
+	let level: ThinkingLevel | undefined = initial;
 	let visibility: "visible" | "hidden" = "hidden";
 	let scope: "session" | "global config" = "global config";
 	let cycleResult: ThinkingLevel | undefined = initial;
@@ -52,6 +52,13 @@ function fakeApi(initial: ThinkingLevel | undefined = ThinkingLevel.Off) {
 			getThinkingVisibility: () => visibility,
 			getThinkingScopeForControl: () => scope,
 			cycleThinkingLevel: () => {
+				cycleCalls++;
+				if (cycleResult === undefined) return undefined;
+				level = cycleResult;
+				scope = "session";
+				return cycleResult;
+			},
+			cycleThinkingLevelForControl: async () => {
 				cycleCalls++;
 				if (cycleResult === undefined) return undefined;
 				level = cycleResult;
@@ -99,6 +106,9 @@ function fakeApi(initial: ThinkingLevel | undefined = ThinkingLevel.Off) {
 		visibilityCalls,
 		temporaryModelCalls,
 		temporarySessionIds,
+		setLevel(value: ThinkingLevel | undefined) {
+			level = value;
+		},
 		setCycleResult(value: ThinkingLevel | undefined) {
 			cycleResult = value;
 		},
@@ -195,6 +205,28 @@ describe("executeNotificationControlCommand", () => {
 		expect(compactCalls).toEqual(["preserve API notes"]);
 	});
 
+	test("reports unavailable effort explicitly", async () => {
+		const { ctx } = fakeCtx();
+		const apiState = fakeApi();
+		apiState.setLevel(undefined);
+		expect(
+			await executeNotificationControlCommand(
+				{ name: "reasoning", action: "status" },
+				ctx as any,
+				apiState.api as any,
+			),
+		).toEqual({
+			status: "ok",
+			message: [
+				"🧠 Reasoning Settings",
+				"Effort: unavailable",
+				"Scope: global config",
+				"Display: off",
+				REASONING_USAGE,
+			].join("\n"),
+		});
+	});
+
 	test("delegates thinking cycles to the model-aware session control", async () => {
 		const { ctx } = fakeCtx();
 		const apiState = fakeApi(ThinkingLevel.Off);
@@ -226,7 +258,7 @@ describe("executeNotificationControlCommand", () => {
 		expect(apiState.cycleCalls).toBe(2);
 	});
 
-	test("fetches canonical usage reports and projects only safe window fields", async () => {
+	test("formats only safe usage DTO fields", async () => {
 		const secret = "credential-sentinel@example.invalid";
 		const { ctx } = fakeCtx({
 			modelRegistry: {
@@ -239,37 +271,14 @@ describe("executeNotificationControlCommand", () => {
 			},
 		});
 		const apiState = fakeApi();
-		apiState.setUsageReports([
-			{
-				provider: secret,
-				metadata: { accountId: secret, email: secret, baseUrl: secret },
-				raw: { accessToken: secret },
-				limits: [
-					{
-						id: "7d",
-						scope: { accountId: secret },
-						window: { id: "7d", label: secret, resetsAt: Date.UTC(2026, 0, 9, 3, 4, 5) },
-						amount: { usedFraction: 0.25 },
-					},
-					{
-						id: "other",
-						scope: { accountId: secret },
-						window: {
-							id: "other",
-							label: "5 Hour",
-							durationMs: 5 * 60 * 60_000,
-							resetsAt: Date.UTC(2026, 0, 2, 3, 4, 5),
-						},
-						amount: { usedFraction: 0.5 },
-					},
-					{
-						id: "5h",
-						window: { id: "5h", label: "Duplicate", resetsAt: Date.UTC(2027, 0, 2, 3, 4, 5) },
-						amount: { usedFraction: 0.9 },
-					},
-				],
-			},
-		]);
+		apiState.setUsageReports({
+			windows: [
+				{ kind: "5h", usedFraction: 0.9, resetsAt: Date.UTC(2027, 0, 2, 3, 4, 5) },
+				{ kind: "7d", usedFraction: 0.25, resetsAt: Date.UTC(2026, 0, 9, 3, 4, 5) },
+			],
+			metadata: { accountId: secret, email: secret, baseUrl: secret },
+			raw: { accessToken: secret },
+		});
 
 		const usage = await executeNotificationControlCommand({ name: "usage" }, ctx as any, apiState.api as any);
 		expect(usage).toEqual({
@@ -290,7 +299,7 @@ describe("executeNotificationControlCommand", () => {
 		});
 		expect(apiState.usageFetchCalls).toBe(1);
 		expect(usage.message).not.toContain(secret);
-		expect(usage.message).not.toContain("Duplicate");
+		expect(usage.message).not.toContain("accessToken");
 	});
 
 	test("keeps local usage and emits a secret-safe log when canonical usage fetch fails", async () => {

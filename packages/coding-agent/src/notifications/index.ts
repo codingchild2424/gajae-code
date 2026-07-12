@@ -24,12 +24,16 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { promisify } from "node:util";
-import { ThinkingLevel } from "@gajae-code/agent-core";
 import type { ImageContent, TextContent } from "@gajae-code/ai";
 import { NotificationServer } from "@gajae-code/natives";
 import { logger, postmortem } from "@gajae-code/utils";
 import { Settings } from "../config/settings";
-import type { ExtensionAPI, ExtensionCommandContext, ExtensionContext } from "../extensibility/extensions";
+import type {
+	ExtensionAPI,
+	ExtensionCommandContext,
+	ExtensionContext,
+	SafeUsageSummary,
+} from "../extensibility/extensions";
 import type {
 	WorkflowGateEmitter,
 	WorkflowGateTerminalController,
@@ -709,43 +713,6 @@ function formatLocalUsage(ctx: ExtensionContext): string {
 	].join("\n");
 }
 
-interface SafeUsageWindow {
-	kind: "5h" | "7d";
-	usedFraction?: number;
-	resetsAt?: number;
-}
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-	return value !== null && typeof value === "object" && !Array.isArray(value);
-}
-
-function classifyUsageWindow(limit: Record<string, unknown>): "5h" | "7d" | undefined {
-	const window = isRecord(limit.window) ? limit.window : undefined;
-	const scope = isRecord(limit.scope) ? limit.scope : undefined;
-	const ids = [window?.id, scope?.windowId, limit.id];
-	for (const id of ids) {
-		if (typeof id !== "string") continue;
-		const normalized = id.toLowerCase();
-		if (normalized === "5h" || normalized === "7d") return normalized;
-	}
-	const durationMs = window?.durationMs;
-	if (typeof durationMs !== "number" || !Number.isFinite(durationMs)) return undefined;
-	if (Math.abs(durationMs - 5 * 60 * 60_000) <= 30 * 60_000) return "5h";
-	if (Math.abs(durationMs - 7 * 24 * 60 * 60_000) <= 12 * 60 * 60_000) return "7d";
-	return undefined;
-}
-
-function getUsageUsedFraction(amount: Record<string, unknown> | undefined): number | undefined {
-	if (!amount) return undefined;
-	const usedFraction = amount.usedFraction;
-	if (typeof usedFraction === "number" && Number.isFinite(usedFraction)) return usedFraction;
-	const used = amount.used;
-	if (typeof used !== "number" || !Number.isFinite(used)) return undefined;
-	if (amount.unit === "percent") return used / 100;
-	const limit = amount.limit;
-	return typeof limit === "number" && Number.isFinite(limit) && limit !== 0 ? used / limit : undefined;
-}
-
 function formatStableResetTime(value: number): string | undefined {
 	if (!Number.isFinite(value)) return undefined;
 	try {
@@ -758,42 +725,10 @@ function formatStableResetTime(value: number): string | undefined {
 	}
 }
 
-function shouldReplaceUsageWindow(current: SafeUsageWindow, candidate: SafeUsageWindow): boolean {
-	if (candidate.usedFraction !== undefined) {
-		if (current.usedFraction === undefined || candidate.usedFraction > current.usedFraction) return true;
-		if (candidate.usedFraction < current.usedFraction) return false;
-	}
-	if (current.usedFraction !== undefined && candidate.usedFraction === undefined) return false;
-	if (candidate.resetsAt === undefined) return false;
-	return current.resetsAt === undefined || candidate.resetsAt < current.resetsAt;
-}
-
-function formatRemoteUsageWindows(reports: unknown): string[] {
-	if (!Array.isArray(reports)) return [];
-	const windows = new Map<SafeUsageWindow["kind"], SafeUsageWindow>();
-	for (const report of reports) {
-		if (!isRecord(report) || !Array.isArray(report.limits)) continue;
-		for (const value of report.limits) {
-			if (!isRecord(value)) continue;
-			const kind = classifyUsageWindow(value);
-			if (!kind) continue;
-			const window = isRecord(value.window) ? value.window : undefined;
-			const amount = isRecord(value.amount) ? value.amount : undefined;
-			const usedFraction = getUsageUsedFraction(amount);
-			const resetsAt = window?.resetsAt;
-			const candidate: SafeUsageWindow = {
-				kind,
-				...(typeof usedFraction === "number" && Number.isFinite(usedFraction) ? { usedFraction } : {}),
-				...(typeof resetsAt === "number" && Number.isFinite(resetsAt) ? { resetsAt } : {}),
-			};
-			const current = windows.get(kind);
-			if (!current || shouldReplaceUsageWindow(current, candidate)) windows.set(kind, candidate);
-		}
-	}
-	return (["5h", "7d"] as const).flatMap(kind => {
-		const window = windows.get(kind);
-		if (!window) return [];
-		const details = [kind === "5h" ? "5-hour limit" : "Weekly limit"];
+function formatRemoteUsageWindows(summary: SafeUsageSummary | null): string[] {
+	if (!summary) return [];
+	return summary.windows.flatMap(window => {
+		const details = [window.kind === "5h" ? "5-hour limit" : "Weekly limit"];
 		if (window.usedFraction !== undefined) details.push(`${Number((window.usedFraction * 100).toFixed(1))}% used`);
 		const resetTime = window.resetsAt === undefined ? undefined : formatStableResetTime(window.resetsAt);
 		if (resetTime) details.push(`resets ${resetTime}`);
@@ -813,7 +748,7 @@ async function formatUsage(ctx: ExtensionContext, api: ExtensionAPI): Promise<st
 }
 
 function formatReasoningSettings(api: ExtensionAPI): string {
-	const level = api.getThinkingLevel() ?? ThinkingLevel.Off;
+	const level = api.getThinkingLevel() ?? "unavailable";
 	const display = api.getThinkingVisibility() === "visible" ? "on" : "off";
 	return [
 		"🧠 Reasoning Settings",
@@ -868,7 +803,7 @@ async function executeNotificationControlCommandUnchecked(
 			const global = command.global === true;
 			if (command.action === "status") return { status: "ok", message: formatReasoningSettings(api) };
 			if (command.action === "cycle") {
-				const next = api.cycleThinkingLevel();
+				const next = await api.cycleThinkingLevelForControl();
 				return next
 					? { status: "ok", message: formatReasoningSettings(api) }
 					: { status: "unavailable", message: "Reasoning effort unavailable for this session." };

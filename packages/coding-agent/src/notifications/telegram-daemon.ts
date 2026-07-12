@@ -125,10 +125,11 @@ export const DAEMON_VERSION = 1;
 /** Capability token advertised when the server supports app-level ping/pong. */
 export const CLIENT_PING_PONG_CAPABILITY = "client_ping_pong";
 /** Protocol version the daemon advertises in its ClientHello. */
-export const NOTIFICATION_PROTOCOL_VERSION = 3;
+export const NOTIFICATION_PROTOCOL_VERSION = 4;
 /** Capability required for typed controls and semantic Selected acknowledgement frames. */
 export const ASK_SELECTED_ACK_CAPABILITY = "ask_selected_ack_v1";
 export const ASK_CONTROLS_CAPABILITY = "ask_controls_v1";
+export const MODEL_CHOICES_CAPABILITY = "model_choices_v1";
 /**
  * Operational generation the current daemon build speaks, persisted into
  * {@link DaemonState.generation} on ownership acquisition. It is tied to the
@@ -1023,7 +1024,20 @@ interface ModelChoiceRoute {
 	/** Logical session current when this choice was rendered. */
 	sessionId: string;
 	selector: string;
+	menuId: string;
+	claimId: string;
+	threadId: string;
+	messageId?: number;
+	state: "rendering" | "ready" | "claimed";
 	expiresAt: number;
+}
+
+interface PendingModelControlRequest {
+	session: SessionSocket;
+	sessionId: string;
+	threadId: string;
+	kind: "list" | "set";
+	menuId?: string;
 }
 
 interface RenderedModelChoice {
@@ -1067,6 +1081,7 @@ export class TelegramNotificationDaemon {
 	readonly sessions = new Map<string, SessionSocket>();
 	/** Ephemeral aliases for model choices; deliberately never serialized across daemon restarts. */
 	#modelChoiceAliases = new Map<string, ModelChoiceRoute>();
+	#pendingModelControlRequests = new Map<string, PendingModelControlRequest>();
 
 	private readonly runtime: NotificationOperatorRuntime;
 	private readonly sessionRouter: OperatorEventRouter<SessionSocket>;
@@ -1827,7 +1842,12 @@ export class TelegramNotificationDaemon {
 						JSON.stringify({
 							type: "hello",
 							protocolVersion: NOTIFICATION_PROTOCOL_VERSION,
-							capabilities: [CLIENT_PING_PONG_CAPABILITY, ASK_CONTROLS_CAPABILITY, ASK_SELECTED_ACK_CAPABILITY],
+							capabilities: [
+								CLIENT_PING_PONG_CAPABILITY,
+								ASK_CONTROLS_CAPABILITY,
+								ASK_SELECTED_ACK_CAPABILITY,
+								MODEL_CHOICES_CAPABILITY,
+							],
 						}),
 					);
 				} catch {}
@@ -1933,11 +1953,17 @@ export class TelegramNotificationDaemon {
 		for (const [alias, route] of this.#modelChoiceAliases) {
 			if (route.sessionId === sessionId) this.#modelChoiceAliases.delete(alias);
 		}
+		for (const [requestId, request] of this.#pendingModelControlRequests) {
+			if (request.sessionId === sessionId) this.#pendingModelControlRequests.delete(requestId);
+		}
 	}
 
 	#clearModelChoiceAliasesForSocket(session: SessionSocket): void {
 		for (const [alias, route] of this.#modelChoiceAliases) {
 			if (route.session === session) this.#modelChoiceAliases.delete(alias);
+		}
+		for (const [requestId, request] of this.#pendingModelControlRequests) {
+			if (request.session === session) this.#pendingModelControlRequests.delete(requestId);
 		}
 	}
 
@@ -1945,6 +1971,12 @@ export class TelegramNotificationDaemon {
 		const now = this.runtime.now();
 		for (const [alias, route] of this.#modelChoiceAliases) {
 			if (route.expiresAt <= now) this.#modelChoiceAliases.delete(alias);
+		}
+	}
+
+	#clearModelChoiceMenu(menuId: string): void {
+		for (const [alias, route] of this.#modelChoiceAliases) {
+			if (route.menuId === menuId) this.#modelChoiceAliases.delete(alias);
 		}
 	}
 
@@ -2772,10 +2804,17 @@ export class TelegramNotificationDaemon {
 		this.runtime.stopInterval("telegram-typing");
 	}
 
-	/** Render successful `/model` lists as session-bound, one-shot inline choices. */
-	async #renderModelChoices(session: SessionSocket, msg: Record<string, unknown>): Promise<boolean> {
+	/** Render one owned `/model` list as a message-bound, one-shot inline menu. */
+	async #renderModelChoices(
+		session: SessionSocket,
+		msg: Record<string, unknown>,
+		request: PendingModelControlRequest,
+	): Promise<boolean> {
 		const logicalSessionId = this.#logicalSessionId(session);
 		if (
+			request.kind !== "list" ||
+			request.session !== session ||
+			request.sessionId !== logicalSessionId ||
 			msg.type !== "control_command_result" ||
 			msg.status !== "ok" ||
 			msg.sessionId !== logicalSessionId ||
@@ -2796,15 +2835,20 @@ export class TelegramNotificationDaemon {
 
 		const rendered = renderThreadedFrame({ ...msg, type: "control_command_result" });
 		if (!rendered?.text) return false;
-		const topicId =
-			(await this.existingTopicForPrivateChat(session.sessionId)) ??
-			(await this.ensureTopic(session.sessionId, this.topicNameFor(session.sessionId, msg)));
-		if (!topicId) return false;
+		const topicId = request.threadId;
+		const menuId = crypto.randomBytes(12).toString("base64url");
 
-		// Each logical session owns only its most recently rendered menu.
 		this.#clearModelChoiceAliases(logicalSessionId);
 		const aliases = choices.map(choice =>
-			this.#putModelChoiceAlias({ session, sessionId: logicalSessionId, selector: choice.selector }),
+			this.#putModelChoiceAlias({
+				session,
+				sessionId: logicalSessionId,
+				selector: choice.selector,
+				menuId,
+				claimId: crypto.randomBytes(12).toString("base64url"),
+				threadId: topicId,
+				state: "rendering",
+			}),
 		);
 		const inline_keyboard = buildButtonGrid(
 			choices.map(choice => choice.label),
@@ -2823,6 +2867,20 @@ export class TelegramNotificationDaemon {
 				logger.warn("notifications: failed to send model selection keyboard");
 				return false;
 			}
+			const result = (response as { result?: { message_id?: unknown } } | undefined)?.result;
+			const messageId = result?.message_id;
+			if (typeof messageId !== "number" || !Number.isSafeInteger(messageId)) {
+				for (const alias of aliases) this.#modelChoiceAliases.delete(alias);
+				logger.warn("notifications: model selection keyboard missing message identity");
+				return false;
+			}
+			for (const alias of aliases) {
+				const route = this.#modelChoiceAliases.get(alias);
+				if (route) {
+					route.messageId = messageId;
+					route.state = "ready";
+				}
+			}
 		} catch {
 			for (const alias of aliases) this.#modelChoiceAliases.delete(alias);
 			logger.warn("notifications: failed to send model selection keyboard");
@@ -2833,8 +2891,28 @@ export class TelegramNotificationDaemon {
 
 	async handleSessionMessage(session: SessionSocket, msg: any): Promise<void> {
 		if (msg && typeof msg === "object") this.#updateLogicalSessionForThreadedFrame(session, msg);
+		let modelRequest: PendingModelControlRequest | undefined;
+		if (
+			msg?.type === "control_command_result" &&
+			typeof msg.requestId === "string" &&
+			(msg.requestId.startsWith("tg:model:list:") || msg.requestId.startsWith("tg:model:set:"))
+		) {
+			modelRequest = this.#pendingModelControlRequests.get(msg.requestId);
+			if (
+				!modelRequest ||
+				modelRequest.session !== session ||
+				modelRequest.sessionId !== this.#logicalSessionId(session)
+			)
+				return;
+			this.#pendingModelControlRequests.delete(msg.requestId);
+		}
 		if (await this.sessionRouter.dispatch(session, msg as Record<string, unknown>)) return;
-		if (await this.#renderModelChoices(session, msg as Record<string, unknown>)) return;
+		if (
+			modelRequest?.kind === "list" &&
+			(await this.#renderModelChoices(session, msg as Record<string, unknown>, modelRequest))
+		) {
+			return;
+		}
 
 		if (typeof msg?.type === "string" && TelegramNotificationDaemon.THREADED_FRAMES.has(msg.type)) {
 			const send = renderThreadedFrame(msg);
@@ -3038,7 +3116,10 @@ export class TelegramNotificationDaemon {
 	async #handleModelChoiceCallback(update: unknown, callbackId: unknown): Promise<boolean> {
 		const callback = (
 			update as {
-				callback_query?: { data?: unknown; message?: { chat?: { id?: unknown } } };
+				callback_query?: {
+					data?: unknown;
+					message?: { chat?: { id?: unknown }; message_id?: unknown; message_thread_id?: unknown };
+				};
 			}
 		).callback_query;
 		const alias = callback?.data;
@@ -3062,30 +3143,43 @@ export class TelegramNotificationDaemon {
 		if (
 			this.sessions.get(session.sessionId) !== session ||
 			this.#logicalSessionId(session) !== route.sessionId ||
-			session.ws.readyState !== WebSocket.OPEN
+			session.ws.readyState !== WebSocket.OPEN ||
+			route.state !== "ready" ||
+			callback?.message?.message_id !== route.messageId ||
+			String(callback?.message?.message_thread_id) !== route.threadId
 		) {
 			this.#modelChoiceAliases.delete(alias);
 			await this.#sendModelStaleGuidance(callbackId);
 			return true;
 		}
 
-		// Delete before send so a duplicate tap can only become stale, never duplicate a control command.
-		this.#modelChoiceAliases.delete(alias);
+		route.state = "claimed";
+		this.#clearModelChoiceMenu(route.menuId);
 		const updateId = (update as { update_id?: unknown }).update_id;
 		const safeUpdateId =
 			typeof updateId === "number" && Number.isSafeInteger(updateId) && updateId >= 0 ? updateId : undefined;
+		const requestId = `tg:model:set:${route.menuId}:${route.claimId}`;
+		this.#pendingModelControlRequests.set(requestId, {
+			session,
+			sessionId: route.sessionId,
+			threadId: route.threadId,
+			kind: "set",
+			menuId: route.menuId,
+		});
 		try {
 			session.ws.send(
 				JSON.stringify({
 					type: "control_command",
 					sessionId: route.sessionId,
 					token: session.token,
-					requestId: safeUpdateId === undefined ? `tg:model:${alias}` : `tg:model:${safeUpdateId}`,
+					requestId,
 					...(safeUpdateId === undefined ? {} : { updateId: safeUpdateId }),
+					threadId: route.threadId,
 					command: { name: "model", action: "set", selector: route.selector },
 				}),
 			);
 		} catch {
+			this.#pendingModelControlRequests.delete(requestId);
 			await this.#sendModelStaleGuidance(callbackId);
 			return true;
 		}
@@ -3348,17 +3442,34 @@ export class TelegramNotificationDaemon {
 							await sendControlNotice("Session control unavailable: session is disconnected.");
 							return;
 						}
-						session.ws.send(
-							JSON.stringify({
-								type: "control_command",
-								sessionId: this.#logicalSessionId(session),
-								token: session.token,
-								requestId: `tg:${inbound.updateId}`,
-								updateId: inbound.updateId,
+						const logicalSessionId = this.#logicalSessionId(session);
+						const isModelList = control.command.name === "model" && control.command.action === "list";
+						const requestId = isModelList ? `tg:model:list:${inbound.updateId}` : `tg:${inbound.updateId}`;
+						if (isModelList) {
+							this.#clearModelChoiceAliasesForSocket(session);
+							this.#pendingModelControlRequests.set(requestId, {
+								session,
+								sessionId: logicalSessionId,
 								threadId: inbound.threadId,
-								command: control.command,
-							}),
-						);
+								kind: "list",
+							});
+						}
+						try {
+							session.ws.send(
+								JSON.stringify({
+									type: "control_command",
+									sessionId: logicalSessionId,
+									token: session.token,
+									requestId,
+									updateId: inbound.updateId,
+									threadId: inbound.threadId,
+									command: control.command,
+								}),
+							);
+						} catch {
+							this.#pendingModelControlRequests.delete(requestId);
+							await sendControlNotice("Session control unavailable: session is disconnected.");
+						}
 						return;
 					}
 					const cfg = hasMedia ? undefined : parseInThreadConfigCommand(inbound.text);
