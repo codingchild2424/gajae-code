@@ -178,6 +178,11 @@ test("session_switch reuses the existing topic instead of spawning a new session
 		const newEndpoint = path.join(notifDir, `${sid}.json`);
 		expect(fs.existsSync(newEndpoint)).toBe(false);
 		expect(fs.existsSync(originalEndpoint)).toBe(true);
+		await waitFor(
+			() => frames.some(f => f.type === "config_update" && f.sessionId === sid),
+			4000,
+			"silent logical-session rekey frame",
+		);
 
 		// The existing topic is renamed: an identity_header with the new title is
 		// re-asserted over the SAME socket (the daemon edits the topic in place).
@@ -288,6 +293,9 @@ test("session_switch to unnamed session reuses socket without switch identity fr
 		expect(fs.existsSync(originalEndpoint)).toBe(true);
 		expect(fs.existsSync(harness.endpoint(harness.sid))).toBe(false);
 		expect(frames.slice(initialFrameCount).some(f => f.type === "identity_header")).toBe(false);
+		expect(frames.slice(initialFrameCount).some(f => f.type === "config_update" && f.sessionId === harness.sid)).toBe(
+			true,
+		);
 
 		await harness.handlers.get("agent_end")!({ type: "agent_end" }, harness.ctx);
 		await waitFor(

@@ -2612,7 +2612,17 @@ export class AcpAgent implements Agent {
 					return true;
 				},
 				getThinkingLevel: () => record.session.thinkingLevel,
-				setThinkingLevel: level => record.session.setThinkingLevel(level),
+				setThinkingLevel: (level, persist) => record.session.setThinkingLevel(level, persist),
+				getThinkingVisibility: () => record.session.getThinkingVisibility(),
+				setThinkingVisibility: (visibility, persist) => record.session.setThinkingVisibility(visibility, persist),
+				cycleThinkingLevel: () => record.session.cycleThinkingLevel(),
+				setThinkingLevelForControl: (level, persist) => record.session.setThinkingLevelForControl(level, persist),
+				setThinkingVisibilityForControl: (visibility, persist) =>
+					record.session.setThinkingVisibilityForControl(visibility, persist),
+				setModelTemporaryForControl: (model, expectedSessionId) =>
+					record.session.setModelTemporaryForControl(model, expectedSessionId),
+				fetchUsageReportsForControl: () => record.session.fetchUsageReportsForControl(),
+				getThinkingScopeForControl: () => record.session.getThinkingScopeForControl(),
 				getSessionName: () => record.session.sessionManager.getSessionName(),
 				setSessionName: async name => {
 					await record.session.sessionManager.setSessionName(name, "user");

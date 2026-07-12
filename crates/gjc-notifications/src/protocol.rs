@@ -645,21 +645,35 @@ pub enum ControlCommandStatus {
 	Unavailable,
 }
 
+/// A Telegram-safe model choice surfaced by a successful `model` list control
+/// result.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ModelChoice {
+	/// Stable selector forwarded back to the session when this choice is tapped.
+	pub selector: String,
+	/// Human-readable button label.
+	pub label:    String,
+}
+
 /// Result of a deterministic transport control command.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ControlCommandResult {
 	/// The session this result belongs to.
-	pub session_id: String,
+	pub session_id:    String,
 	/// Client request id being answered.
-	pub request_id: String,
+	pub request_id:    String,
 	/// Telegram update id this result corresponds to, when known.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
-	pub update_id:  Option<i64>,
+	pub update_id:     Option<i64>,
 	/// Terminal command status.
-	pub status:     ControlCommandStatus,
+	pub status:        ControlCommandStatus,
 	/// Short deterministic Telegram-visible text.
-	pub message:    String,
+	pub message:       String,
+	/// Optional model choices for a successful bare `model` list request.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub model_choices: Option<Vec<ModelChoice>>,
 }
 
 /// Agent loop activity state, driving the client's live typing indicator.
@@ -1185,13 +1199,17 @@ mod tests {
 	}
 
 	#[test]
-	fn control_command_result_serializes() {
+	fn control_command_result_model_choices_roundtrip() {
 		let msg = ServerMessage::ControlCommandResult(ControlCommandResult {
-			session_id: "s1".into(),
-			request_id: "r1".into(),
-			update_id:  Some(42),
-			status:     ControlCommandStatus::Ok,
-			message:    "Context: 1/2 (50.0%)".into(),
+			session_id:    "s1".into(),
+			request_id:    "r1".into(),
+			update_id:     Some(42),
+			status:        ControlCommandStatus::Ok,
+			message:       "Select a model".into(),
+			model_choices: Some(vec![ModelChoice {
+				selector: "provider/model".into(),
+				label:    "Model".into(),
+			}]),
 		});
 		let v = serde_json::to_value(&msg).unwrap();
 		assert_eq!(v["type"], "control_command_result");
@@ -1199,6 +1217,18 @@ mod tests {
 		assert_eq!(v["requestId"], "r1");
 		assert_eq!(v["updateId"], 42);
 		assert_eq!(v["status"], "ok");
+		assert_eq!(v["modelChoices"][0]["selector"], "provider/model");
+		assert_eq!(serde_json::from_value::<ServerMessage>(v).unwrap(), msg);
+	}
+
+	#[test]
+	fn control_command_result_without_model_choices_remains_compatible() {
+		let raw = r#"{"type":"control_command_result","sessionId":"s1","requestId":"r1","status":"ok","message":"done"}"#;
+		let msg: ServerMessage = serde_json::from_str(raw).unwrap();
+		match msg {
+			ServerMessage::ControlCommandResult(result) => assert_eq!(result.model_choices, None),
+			other => panic!("expected control_command_result, got {other:?}"),
+		}
 	}
 
 	#[test]
