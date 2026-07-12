@@ -33,6 +33,8 @@ type Frame = {
 	requestId?: string;
 	status?: string;
 	message?: string;
+	redact?: boolean;
+	verbosity?: "lean" | "verbose";
 };
 
 const tempDirs: string[] = [];
@@ -82,6 +84,7 @@ function createHarness(
 			getSessionName: () => name,
 			getArtifactsDir: () => cwd,
 			getCwd: () => cwd,
+			getSessionFile: () => path.join(cwd, ".gjc", "agent", "sessions", `ts_${sid}.jsonl`),
 		},
 	} as never;
 
@@ -422,11 +425,12 @@ test("session_switch reason=resume starts a fresh runtime for the resumed sessio
 	});
 }, 30000);
 
-test("resume fences in-flight controls before adoption and rejects handoff/close-grace ingress", async () => {
+test("resume fences in-flight controls and rejects stale handoff/close-grace ingress", async () => {
 	await withNotifications(async () => {
 		const mutationRelease = Promise.withResolvers<void>();
 		const mutationSessions: string[] = [];
 		const visibilityCalls: string[] = [];
+		const userMessageSessions: string[] = [];
 		let activeSessionId: string | undefined;
 		let controlStarted = false;
 		const harness = createHarness("gjc-notif-resume-stale-control-", "Original", {
@@ -441,7 +445,11 @@ test("resume fences in-flight controls before adoption and rejects handoff/close
 			setThinkingVisibilityForControl: async () => {
 				visibilityCalls.push(activeSessionId ?? "missing");
 			},
+			sendUserMessage: () => {
+				userMessageSessions.push(activeSessionId ?? "missing");
+			},
 		});
+
 		await harness.handlers.get("session_start")!({ type: "session_start" }, harness.ctx);
 		const idA = harness.sid;
 		const idB = `resumed-${idA}`;
@@ -486,13 +494,49 @@ test("resume fences in-flight controls before adoption and rejects handoff/close
 				command: { name: "reasoning", action: "show" },
 			}),
 		);
+		// Free text and config are silent on rejection, unlike controls. Exercise
+		// both while the held A control keeps the resume fence open.
+		ws.send(
+			JSON.stringify({
+				type: "user_message",
+				sessionId: idA,
+				token,
+				updateId: 1001,
+				text: "stale during handoff",
+			}),
+		);
+		ws.send(
+			JSON.stringify({
+				type: "config_command",
+				sessionId: idA,
+				token,
+				verbosity: "lean",
+				redact: true,
+			}),
+		);
+		ws.send(
+			JSON.stringify({
+				type: "control_command",
+				sessionId: idA,
+				token,
+				requestId: "handoff-window-after-text-config",
+				command: { name: "reasoning", action: "show" },
+			}),
+		);
+
 		await waitFor(
 			() =>
 				frames.some(
-					frame => frame.type === "control_command_result" && frame.requestId === "handoff-window-visibility",
+					frame =>
+						frame.type === "control_command_result" && frame.requestId === "handoff-window-after-text-config",
 				),
 			4000,
 			"handoff-window stale result",
+		);
+		await sleep(50);
+		expect(userMessageSessions).toEqual([]);
+		expect(frames.some(frame => frame.type === "config_update" && (frame.redact || frame.verbosity === "lean"))).toBe(
+			false,
 		);
 
 		mutationRelease.resolve();
@@ -534,19 +578,77 @@ test("resume fences in-flight controls before adoption and rejects handoff/close
 			4000,
 			"old session close frame",
 		);
+		// The close frame is followed by a deliberate 100 ms grace interval. A is
+		// no longer current, so these must not steer the newly current B or mutate
+		// its notification settings while the old socket is still accepting frames.
+		ws.send(
+			JSON.stringify({
+				type: "user_message",
+				sessionId: idA,
+				token,
+				updateId: 1002,
+				text: "stale during close grace",
+			}),
+		);
+		ws.send(
+			JSON.stringify({
+				type: "config_command",
+				sessionId: idA,
+				token,
+				verbosity: "lean",
+				redact: true,
+			}),
+		);
+		ws.send(
+			JSON.stringify({
+				type: "control_command",
+				sessionId: idA,
+				token,
+				requestId: "close-grace-after-text-config",
+				command: { name: "reasoning", action: "show" },
+			}),
+		);
+
 		await waitFor(
 			() =>
 				frames.some(
-					frame => frame.type === "control_command_result" && frame.requestId === "close-grace-visibility",
+					frame => frame.type === "control_command_result" && frame.requestId === "close-grace-after-text-config",
 				),
 			4000,
 			"close-grace stale result",
 		);
+		await sleep(25);
+		expect(userMessageSessions).toEqual([]);
+		expect(frames.some(frame => frame.type === "config_update" && (frame.redact || frame.verbosity === "lean"))).toBe(
+			false,
+		);
 		await switchPromise;
 
+		await waitFor(() => fs.existsSync(harness.endpoint(idB)), 4000, "resumed endpoint file");
+		const { frames: framesB, ws: wsB } = await connectFramesWithSocket(harness.endpoint(idB));
+		const { token: tokenB } = readEndpoint(harness.endpoint(idB));
+		sendReasoningVisibilityControl(wsB, idB, tokenB, "resumed-b-control");
+		await waitFor(
+			() =>
+				framesB.some(frame => frame.type === "control_command_result" && frame.requestId === "resumed-b-control"),
+			4000,
+			"resumed B control result",
+		);
+
 		expect(mutationSessions).toEqual([idA]);
-		expect(visibilityCalls).toEqual([]);
-		for (const requestId of ["handoff-window-visibility", "close-grace-visibility"]) {
+		expect(userMessageSessions).toEqual([]);
+		expect(visibilityCalls).toEqual([idB]);
+		expect(
+			framesB.find(frame => frame.type === "control_command_result" && frame.requestId === "resumed-b-control"),
+		).toMatchObject({
+			status: "ok",
+		});
+		for (const requestId of [
+			"handoff-window-visibility",
+			"handoff-window-after-text-config",
+			"close-grace-visibility",
+			"close-grace-after-text-config",
+		]) {
 			expect(
 				frames.find(frame => frame.type === "control_command_result" && frame.requestId === requestId),
 			).toMatchObject({
@@ -554,6 +656,108 @@ test("resume fences in-flight controls before adoption and rejects handoff/close
 				message: "Button is stale. Run /model again.",
 			});
 		}
+	});
+}, 30000);
+
+test("resume fences a target whose filename claims A but whose session header is B", async () => {
+	await withNotifications(async () => {
+		const mutationRelease = Promise.withResolvers<void>();
+		const mutationSessions: string[] = [];
+		let activeSessionId: string | undefined;
+		let controlStarted = false;
+		const harness = createHarness("gjc-notif-resume-disguised-target-", "Original", {
+			getThinkingLevel: () => "off",
+			getThinkingVisibility: () => "hidden",
+			getThinkingScopeForControl: () => "session",
+			setThinkingLevelForControl: async () => {
+				controlStarted = true;
+				await mutationRelease.promise;
+				mutationSessions.push(activeSessionId ?? "missing");
+			},
+		});
+		const { ws, token } = await startAndConnectWithSocket(harness);
+		const idA = harness.sid;
+		const idB = `resumed-${idA}`;
+		activeSessionId = idA;
+
+		ws.send(
+			JSON.stringify({
+				type: "control_command",
+				sessionId: idA,
+				token,
+				requestId: "held-disguised-target-control",
+				command: { name: "reasoning", action: "set", level: "high", global: true },
+			}),
+		);
+		await waitFor(() => controlStarted, 4000, "held control dispatch");
+
+		// SessionManager reads the header, not the filename. This target's name
+		// parses as A, but its header identifies B and its resolved path differs
+		// from A's current file, so it is a real resume and must be fenced.
+		const targetSessionFile = path.join(harness.cwd, ".gjc", "agent", "sessions", `disguised_${idA}.jsonl`);
+		fs.mkdirSync(path.dirname(targetSessionFile), { recursive: true });
+		fs.writeFileSync(targetSessionFile, `${JSON.stringify({ type: "session", id: idB })}\n`);
+
+		let beforeSwitchFinished = false;
+		const resumePromise = Promise.resolve(
+			harness.handlers.get("session_before_switch")!(
+				{ type: "session_before_switch", reason: "resume", targetSessionFile },
+				harness.ctx,
+			),
+		)
+			.then(() => {
+				beforeSwitchFinished = true;
+				harness.sid = idB;
+				harness.name = "Resumed Session";
+				activeSessionId = idB;
+				return harness.handlers.get("session_switch")!(
+					{ type: "session_switch", reason: "resume", previousSessionFile: harness.previousSessionFile(idA) },
+					harness.ctx,
+				);
+			})
+			.then(() => undefined);
+		await sleep(100);
+		expect(beforeSwitchFinished).toBe(false);
+		expect(fs.existsSync(harness.endpoint(idB))).toBe(false);
+
+		mutationRelease.resolve();
+		await resumePromise;
+		expect(mutationSessions).toEqual([idA]);
+		await waitFor(() => fs.existsSync(harness.endpoint(idB)), 4000, "resumed endpoint file");
+	});
+}, 30000);
+
+test("resume reload of the current file leaves inbound controls admitted", async () => {
+	await withNotifications(async () => {
+		const visibilityCalls: string[] = [];
+		let activeSessionId: string | undefined;
+		const harness = createHarness("gjc-notif-resume-same-file-", "Original", {
+			getThinkingLevel: () => "off",
+			getThinkingVisibility: () => "hidden",
+			getThinkingScopeForControl: () => "session",
+			setThinkingVisibilityForControl: async () => {
+				visibilityCalls.push(activeSessionId ?? "missing");
+			},
+		});
+		const { frames, ws, token } = await startAndConnectWithSocket(harness);
+		const id = harness.sid;
+		activeSessionId = id;
+
+		await harness.handlers.get("session_before_switch")!(
+			{ type: "session_before_switch", reason: "resume", targetSessionFile: harness.previousSessionFile(id) },
+			harness.ctx,
+		);
+		sendReasoningVisibilityControl(ws, id, token, "same-file-resume-control");
+		await waitFor(
+			() =>
+				frames.some(
+					frame => frame.type === "control_command_result" && frame.requestId === "same-file-resume-control",
+				),
+			4000,
+			"same-file resume control result",
+		);
+		expect(frames.find(frame => frame.requestId === "same-file-resume-control")).toMatchObject({ status: "ok" });
+		expect(visibilityCalls).toEqual([id]);
 	});
 }, 30000);
 

@@ -1063,8 +1063,20 @@ export function createNotificationsExtension(api: ExtensionAPI, options: { setti
 
 	const sessionId = (ctx: ExtensionContext): string => ctx.sessionManager.getSessionId();
 	const sleep = (ms: number): Promise<void> => new Promise(resolve => setTimeout(resolve, ms));
-	const isCurrentControlRuntime = (runtime: SessionRuntime, ctx: ExtensionContext): boolean =>
-		runtime.acceptingInbound && runtimes.get(runtime.sessionId) === runtime && sessionId(ctx) === runtime.sessionId;
+	/**
+	 * Admission guard for every session-mutating WebSocket inbound route. The
+	 * callback closes over a runtime, so require that exact object to still be
+	 * current as well as its logical session and the frame's claimed session.
+	 */
+	const isCurrentInboundRuntime = (
+		runtime: SessionRuntime | undefined,
+		ctx: ExtensionContext,
+		inboundSessionId: string,
+	): boolean =>
+		runtime?.acceptingInbound === true &&
+		runtimes.get(runtime.sessionId) === runtime &&
+		sessionId(ctx) === runtime.sessionId &&
+		inboundSessionId === runtime.sessionId;
 	const isCurrentControlResultRuntime = (runtime: SessionRuntime, ctx: ExtensionContext): boolean =>
 		runtimes.get(runtime.sessionId) === runtime && sessionId(ctx) === runtime.sessionId;
 
@@ -1304,6 +1316,8 @@ export function createNotificationsExtension(api: ExtensionAPI, options: { setti
 		server.onInbound((err, inbound) => {
 			if (err || !inbound) return;
 			if (inbound.kind === "user_message") {
+				const activeRuntime = runtime;
+				if (!activeRuntime || !isCurrentInboundRuntime(activeRuntime, ctx, inbound.sessionId)) return;
 				// Inject as a user turn (steers/continues the agent; the resulting
 				// turn streams back via the turn_end handler even when not idle).
 				// Record the update id so it can be acked as "consumed" on the next
@@ -1311,7 +1325,7 @@ export function createNotificationsExtension(api: ExtensionAPI, options: { setti
 				const text = inbound.text ?? "";
 				const images = inbound.images ?? [];
 				if (!text && images.length === 0) return;
-				if (runtime && typeof inbound.updateId === "number") runtime.pendingInbound.add(inbound.updateId);
+				if (typeof inbound.updateId === "number") activeRuntime.pendingInbound.add(inbound.updateId);
 				const content: string | (TextContent | ImageContent)[] =
 					images.length > 0
 						? [
@@ -1323,14 +1337,15 @@ export function createNotificationsExtension(api: ExtensionAPI, options: { setti
 							]
 						: text;
 				try {
-					api.sendUserMessage(content, runtime?.busy ? { deliverAs: "steer" } : undefined);
+					api.sendUserMessage(content, activeRuntime.busy ? { deliverAs: "steer" } : undefined);
 				} catch (e) {
 					logger.warn(`notifications: sendUserMessage failed: ${String(e)}`);
 				}
 				return;
 			}
 			if (inbound.kind === "config_command") {
-				if (!runtime) return;
+				const activeRuntime = runtime;
+				if (!activeRuntime || !isCurrentInboundRuntime(activeRuntime, ctx, inbound.sessionId)) return;
 				const update: {
 					type: "config_update";
 					sessionId: string;
@@ -1338,19 +1353,19 @@ export function createNotificationsExtension(api: ExtensionAPI, options: { setti
 					redact?: boolean;
 				} = {
 					type: "config_update",
-					sessionId: id,
+					sessionId: activeRuntime.sessionId,
 				};
 				if (inbound.verbosity === "lean" || inbound.verbosity === "verbose") {
-					runtime.verbosity = inbound.verbosity;
+					activeRuntime.verbosity = inbound.verbosity;
 					update.verbosity = inbound.verbosity;
 				}
 				if (typeof inbound.redact === "boolean") {
-					runtime.redact = inbound.redact;
+					activeRuntime.redact = inbound.redact;
 					update.redact = inbound.redact;
 				}
 				if (update.verbosity !== undefined || update.redact !== undefined) {
 					try {
-						runtime.server.pushFrame(JSON.stringify(update));
+						activeRuntime.server.pushFrame(JSON.stringify(update));
 					} catch (e) {
 						logger.warn(`notifications: config_update failed: ${String(e)}`);
 					}
@@ -1359,7 +1374,7 @@ export function createNotificationsExtension(api: ExtensionAPI, options: { setti
 			if (inbound.kind === "control_command") {
 				if (!runtime || !inbound.requestId) return;
 				const activeRuntime = runtime;
-				if (!isCurrentControlRuntime(activeRuntime, ctx) || inbound.sessionId !== activeRuntime.sessionId) {
+				if (!isCurrentInboundRuntime(activeRuntime, ctx, inbound.sessionId)) {
 					activeRuntime.server.pushFrame(
 						JSON.stringify({
 							type: "control_command_result",
@@ -1673,10 +1688,17 @@ export function createNotificationsExtension(api: ExtensionAPI, options: { setti
 	// settles against the current session rather than the restored one. The fence
 	// is transactional: a cancelled or failed resume reopens only this exact
 	// runtime after AgentSession has retained or restored its original session.
+	//
+	// Do not add another timeout here. If the extension handler itself times out,
+	// AgentSession has already cancelled compaction before this event; compact
+	// checks its abort signal and captured session before appending, reasoning
+	// controls are serialized and session-checked at commit, and model controls
+	// carry their expected session through every asynchronous commit boundary.
 	api.on("session_before_switch", async (event, ctx) => {
 		if (event.reason !== "resume" || !event.targetSessionFile) return;
+		const currentSessionFile = ctx.sessionManager.getSessionFile();
+		if (currentSessionFile && path.resolve(currentSessionFile) === path.resolve(event.targetSessionFile)) return;
 		const id = sessionId(ctx);
-		if (sessionIdFromFile(event.targetSessionFile) === id) return;
 		const rt = runtimes.get(id);
 		if (!rt) return;
 		resumeFences.set(rt, { sessionId: id, targetSessionFile: event.targetSessionFile });
