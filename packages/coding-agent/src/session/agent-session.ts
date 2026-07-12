@@ -11297,6 +11297,7 @@ export class AgentSession {
 	async #emitSessionSwitchRollback(
 		outcome: "cancelled" | "error",
 		targetSessionFile: string,
+		previousSessionId: string,
 		previousSessionFile: string | undefined,
 	): Promise<void> {
 		try {
@@ -11306,12 +11307,14 @@ export class AgentSession {
 				targetSessionFile,
 				outcome,
 				previousSessionFile,
+				previousSessionId,
 			});
 		} catch (emitError) {
 			logger.warn("Failed to emit session switch rollback event", {
 				outcome,
 				targetSessionFile,
 				previousSessionFile,
+				previousSessionId,
 				error: String(emitError),
 			});
 		}
@@ -11324,6 +11327,7 @@ export class AgentSession {
 	 * @returns true if switch completed, false if cancelled by hook
 	 */
 	async switchSession(sessionPath: string): Promise<boolean> {
+		const previousSessionId = this.sessionManager.getSessionId();
 		this.abortCompaction();
 		await this.#waitForReasoningMutations();
 
@@ -11340,7 +11344,7 @@ export class AgentSession {
 			})) as SessionBeforeSwitchResult | undefined;
 
 			if (result?.cancel) {
-				await this.#emitSessionSwitchRollback("cancelled", sessionPath, previousSessionFile);
+				await this.#emitSessionSwitchRollback("cancelled", sessionPath, previousSessionId, previousSessionFile);
 				return false;
 			}
 		}
@@ -11509,7 +11513,7 @@ export class AgentSession {
 			this.agent.serviceTier = previousServiceTier;
 			this.#syncTodoPhasesFromBranch();
 			this.#reconnectToAgent();
-			await this.#emitSessionSwitchRollback("error", sessionPath, previousSessionFile);
+			await this.#emitSessionSwitchRollback("error", sessionPath, previousSessionId, previousSessionFile);
 			if (restoreMcpError) {
 				throw restoreMcpError;
 			}

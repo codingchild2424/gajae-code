@@ -55,8 +55,10 @@ export interface SessionSwitchRollbackEvent {
 	targetSessionFile: string;
 	/** Final outcome of the switch attempt */
 	outcome: "cancelled" | "error";
-	/** Session file retained or restored after the unsuccessful switch */
+	/** Non-authoritative session file context retained or restored for audit */
 	previousSessionFile: string | undefined;
+	/** Authoritative logical session ID retained or restored after the unsuccessful switch */
+	previousSessionId: string;
 }
 
 /** Fired before branching a session (can be cancelled) */

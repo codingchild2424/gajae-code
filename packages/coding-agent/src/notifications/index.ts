@@ -1686,13 +1686,18 @@ export function createNotificationsExtension(api: ExtensionAPI, options: { setti
 
 	api.on("session_switch_rollback", (event, ctx) => {
 		if (event.reason !== "resume" || (event.outcome !== "cancelled" && event.outcome !== "error")) return;
-		const id = sessionId(ctx);
-		const previousId = sessionIdFromFile(event.previousSessionFile);
-		if (!previousId || previousId !== id || sessionIdFromFile(event.targetSessionFile) === id) return;
-		const rt = runtimes.get(id);
-		if (!rt) return;
+		const currentId = sessionId(ctx);
+		if (currentId !== event.previousSessionId) return;
+		const rt = runtimes.get(event.previousSessionId);
+		if (!rt || rt.sessionId !== currentId || runtimes.get(currentId) !== rt) return;
 		const fence = resumeFences.get(rt);
-		if (!fence || fence.sessionId !== id || fence.targetSessionFile !== event.targetSessionFile) return;
+		if (
+			!fence ||
+			fence.sessionId !== event.previousSessionId ||
+			fence.targetSessionFile !== event.targetSessionFile
+		) {
+			return;
+		}
 		resumeFences.delete(rt);
 		rt.acceptingInbound = true;
 	});

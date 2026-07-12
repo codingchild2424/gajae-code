@@ -398,6 +398,7 @@ describe("AgentSession concurrent prompt guard", () => {
 		const currentSessionManager = SessionManager.create(tempDir, tempDir);
 		await currentSessionManager.flush();
 		const previousSessionFile = currentSessionManager.getSessionFile();
+		const previousSessionId = currentSessionManager.getSessionId();
 		if (!previousSessionFile) throw new Error("Expected current session file");
 		const targetSessionFile = path.join(tempDir, "cancelled-target.jsonl");
 		const emittedEvents: Array<Record<string, unknown>> = [];
@@ -429,6 +430,7 @@ describe("AgentSession concurrent prompt guard", () => {
 				targetSessionFile,
 				outcome: "cancelled",
 				previousSessionFile,
+				previousSessionId,
 			},
 		]);
 	});
@@ -449,6 +451,7 @@ describe("AgentSession concurrent prompt guard", () => {
 		currentSessionManager.appendMessage({ role: "user", content: "current session", timestamp: originalTimestamp });
 		await currentSessionManager.flush();
 		const previousSessionFile = currentSessionManager.getSessionFile();
+		const previousSessionId = currentSessionManager.getSessionId();
 		if (!previousSessionFile) throw new Error("Expected current session file");
 		const targetSessionManager = SessionManager.create(tempDir, tempDir);
 		targetSessionManager.appendMessage({ role: "user", content: "target session", timestamp: Date.now() });
@@ -500,6 +503,7 @@ describe("AgentSession concurrent prompt guard", () => {
 				targetSessionFile,
 				outcome: "error",
 				previousSessionFile,
+				previousSessionId,
 			},
 		]);
 	});

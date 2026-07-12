@@ -557,7 +557,7 @@ test("resume fences in-flight controls before adoption and rejects handoff/close
 	});
 }, 30000);
 
-test("resume rollback after a later handler cancellation restores controls on the fenced runtime", async () => {
+test("resume rollback after a later handler cancellation restores controls with an undefined previousSessionFile", async () => {
 	await withNotifications(async () => {
 		const visibilitySessions: string[] = [];
 		let activeSessionId: string | undefined;
@@ -602,7 +602,8 @@ test("resume rollback after a later handler cancellation restores controls on th
 				reason: "resume",
 				outcome: "cancelled",
 				targetSessionFile,
-				previousSessionFile: harness.previousSessionFile(idA),
+				previousSessionFile: undefined,
+				previousSessionId: idA,
 			},
 			harness.ctx,
 		);
@@ -620,7 +621,7 @@ test("resume rollback after a later handler cancellation restores controls on th
 	});
 }, 30000);
 
-test("resume rollback after target load failure restores controls only after A is current again", async () => {
+test("resume rollback after target load failure restores controls with a non-canonical previousSessionFile", async () => {
 	await withNotifications(async () => {
 		const visibilitySessions: string[] = [];
 		let activeSessionId: string | undefined;
@@ -657,7 +658,8 @@ test("resume rollback after target load failure restores controls only after A i
 				reason: "resume",
 				outcome: "error",
 				targetSessionFile,
-				previousSessionFile: harness.previousSessionFile(idA),
+				previousSessionFile: path.join(harness.cwd, "rollback-audit-context.jsonl"),
+				previousSessionId: idA,
 			},
 			harness.ctx,
 		);
@@ -728,6 +730,7 @@ test("successful resume never re-enables the stopped fenced runtime", async () =
 				outcome: "error",
 				targetSessionFile,
 				previousSessionFile: harness.previousSessionFile(idA),
+				previousSessionId: idA,
 			},
 			harness.ctx,
 		);
