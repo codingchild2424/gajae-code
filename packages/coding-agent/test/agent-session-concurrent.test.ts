@@ -15,8 +15,14 @@ import type { Rule } from "@gajae-code/coding-agent/capability/rule";
 import { ModelRegistry } from "@gajae-code/coding-agent/config/model-registry";
 import { Settings } from "@gajae-code/coding-agent/config/settings";
 import { TtsrManager } from "@gajae-code/coding-agent/export/ttsr";
-import type { ExtensionRunner } from "@gajae-code/coding-agent/extensibility/extensions/runner";
+import { ExtensionRuntime } from "@gajae-code/coding-agent/extensibility/extensions/loader";
+import {
+	EXTENSION_HANDLER_TIMEOUT_MS,
+	ExtensionRunner,
+	testSetExtensionHandlerTimeoutMs,
+} from "@gajae-code/coding-agent/extensibility/extensions/runner";
 import type {
+	Extension,
 	ExtensionActions,
 	ExtensionCommandContextActions,
 	ExtensionContextActions,
@@ -54,6 +60,7 @@ describe("AgentSession concurrent prompt guard", () => {
 		}
 		vi.restoreAllMocks();
 		AsyncJobManager.resetForTests();
+		testSetExtensionHandlerTimeoutMs(EXTENSION_HANDLER_TIMEOUT_MS);
 	});
 
 	async function createSession() {
@@ -482,6 +489,102 @@ describe("AgentSession concurrent prompt guard", () => {
 		heldActions.resolve();
 		expect(await switching).toBe(true);
 		expect(session.sessionId).toBe(target.sessionId);
+	});
+
+	it("drains pre-return actions and expires authority for direct runner credential events", async () => {
+		const model = getBundledModel("anthropic", "claude-sonnet-4-5")!;
+		const staleModel = { ...model, id: "stale-direct-runner-model" };
+		const releaseUnawaitedAction = Promise.withResolvers<void>();
+		const releaseTimedOutHandler = Promise.withResolvers<void>();
+		const unawaitedActionStarted = Promise.withResolvers<void>();
+		const handlerTimedOut = Promise.withResolvers<void>();
+		let lateMutationResults: Promise<PromiseSettledResult<unknown>[]> | undefined;
+		const runtime = new ExtensionRuntime();
+		const runtimeActions = runtime as unknown as {
+			setModel(nextModel: typeof model): void | Promise<void>;
+			setLabel(entryId: string, label: string | undefined): void;
+			sendMessage(message: { customType: string; content: string; display: boolean }): void | Promise<void>;
+		};
+		const extension: Extension = {
+			path: "test://direct-runner-authority",
+			resolvedPath: "test://direct-runner-authority",
+			handlers: new Map([
+				[
+					"credential_disabled",
+					[
+						async () => {
+							void runtimeActions.setModel(model);
+							await unawaitedActionStarted.promise;
+							await releaseTimedOutHandler.promise;
+							lateMutationResults = Promise.allSettled([
+								Promise.resolve().then(() => runtimeActions.setLabel("late-entry", "late")),
+								Promise.resolve().then(() =>
+									runtimeActions.sendMessage({ customType: "late-message", content: "late", display: true }),
+								),
+								Promise.resolve().then(() => runtimeActions.setModel(staleModel)),
+							]);
+						},
+					],
+				],
+			]),
+			tools: new Map(),
+			messageRenderers: new Map(),
+			commands: new Map(),
+			flags: new Map(),
+			shortcuts: new Map(),
+		};
+		const extensionRunner = new ExtensionRunner([extension], runtime, tempDir, {} as never, {} as never);
+		const currentSessionManager = await createPersistedTransitionSession(extensionRunner);
+		const originalSessionId = currentSessionManager.getSessionId();
+		const target = await createTransitionTargetSession("target session B");
+		const originalSetModel = session.setModel.bind(session);
+		vi.spyOn(session, "setModel").mockImplementation(async (nextModel, role, options) => {
+			if (nextModel.id !== model.id) return originalSetModel(nextModel, role, options);
+			unawaitedActionStarted.resolve();
+			await releaseUnawaitedAction.promise;
+		});
+		await initializeExtensions(session, {
+			reportSendError: () => {},
+			reportRuntimeError: () => {},
+		});
+		extensionRunner.onError(error => {
+			if (error.event === "credential_disabled" && error.error.includes("timed out")) {
+				handlerTimedOut.resolve();
+			}
+		});
+		testSetExtensionHandlerTimeoutMs(20);
+
+		const emission = extensionRunner.emit({
+			type: "credential_disabled",
+			provider: "anthropic",
+			disabledCause: "test",
+		});
+		await handlerTimedOut.promise;
+		let emissionReturned = false;
+		void emission.then(() => {
+			emissionReturned = true;
+		});
+		await Bun.sleep(0);
+		expect(emissionReturned).toBe(false);
+
+		releaseUnawaitedAction.resolve();
+		await emission;
+		expect(emissionReturned).toBe(true);
+		expect(await session.switchSession(target.sessionFile)).toBe(true);
+		expect(session.sessionId).toBe(target.sessionId);
+		const targetEntries = session.sessionManager.getEntries();
+		const targetMessages = [...session.messages];
+		const targetModelId = session.model?.id;
+
+		releaseTimedOutHandler.resolve();
+		await waitFor(() => lateMutationResults !== undefined);
+		const lateResults = await lateMutationResults!;
+		expect(lateResults.every(result => result.status === "rejected")).toBe(true);
+		expect(session.sessionId).toBe(target.sessionId);
+		expect(session.sessionManager.getEntries()).toEqual(targetEntries);
+		expect(session.messages).toEqual(targetMessages);
+		expect(session.model?.id).toBe(targetModelId);
+		expect(currentSessionManager.getSessionId()).not.toBe(originalSessionId);
 	});
 
 	it("rejects delayed session_start mutations after a successor session commits", async () => {

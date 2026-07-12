@@ -60,6 +60,7 @@ interface BeforeAgentStartCombinedResult {
 }
 
 export type ExtensionErrorListener = (error: ExtensionError) => void;
+export type ExtensionEmissionAuthorityScope = <T>(dispatch: () => Promise<T>) => Promise<T>;
 
 export const EXTENSION_HANDLER_TIMEOUT_MS = 30_000;
 let extensionHandlerTimeoutMs = EXTENSION_HANDLER_TIMEOUT_MS;
@@ -191,6 +192,8 @@ export class ExtensionRunner {
 	#uiContext: ExtensionUIContext;
 	#errorListeners: Set<ExtensionErrorListener> = new Set();
 	#handlersByEvent: Map<string, IndexedHandler[]> = new Map();
+	#emissionAuthorityScope: ExtensionEmissionAuthorityScope | undefined;
+	#emissionAuthorityScopeConfigured = false;
 
 	#getModel: () => Model | undefined = () => undefined;
 	#isIdleFn: () => boolean = () => true;
@@ -242,6 +245,14 @@ export class ExtensionRunner {
 		});
 
 		this.#handlersByEvent = ExtensionRunner.#indexHandlers(extensions);
+	}
+
+	setEmissionAuthorityScope(scope: ExtensionEmissionAuthorityScope): void {
+		if (this.#emissionAuthorityScopeConfigured) {
+			throw new Error("Extension emission authority scope is already configured");
+		}
+		this.#emissionAuthorityScope = scope;
+		this.#emissionAuthorityScopeConfigured = true;
 	}
 
 	static #indexHandlers(extensions: Extension[]): Map<string, IndexedHandler[]> {
@@ -559,6 +570,10 @@ export class ExtensionRunner {
 		};
 	}
 
+	#runWithEmissionAuthority<T>(dispatch: () => Promise<T>): Promise<T> {
+		return this.#emissionAuthorityScope ? this.#emissionAuthorityScope(dispatch) : dispatch();
+	}
+
 	#isSessionBeforeEvent(event: RunnerEmitEvent): event is SessionBeforeEvent {
 		return (
 			event.type === "session_before_switch" ||
@@ -618,7 +633,11 @@ export class ExtensionRunner {
 		}
 	}
 
-	async emit<TEvent extends RunnerEmitEvent>(event: TEvent): Promise<RunnerEmitResult<TEvent>> {
+	emit<TEvent extends RunnerEmitEvent>(event: TEvent): Promise<RunnerEmitResult<TEvent>> {
+		return this.#runWithEmissionAuthority(() => this.#emit(event));
+	}
+
+	async #emit<TEvent extends RunnerEmitEvent>(event: TEvent): Promise<RunnerEmitResult<TEvent>> {
 		const handlers = this.#handlersByEvent.get(event.type) ?? [];
 		if (handlers.length === 0) return undefined as RunnerEmitResult<TEvent>;
 
@@ -643,7 +662,11 @@ export class ExtensionRunner {
 		return result as RunnerEmitResult<TEvent>;
 	}
 
-	async emitToolResult(event: ToolResultEvent): Promise<ToolResultEventResult | undefined> {
+	emitToolResult(event: ToolResultEvent): Promise<ToolResultEventResult | undefined> {
+		return this.#runWithEmissionAuthority(() => this.#emitToolResult(event));
+	}
+
+	async #emitToolResult(event: ToolResultEvent): Promise<ToolResultEventResult | undefined> {
 		const handlers = this.#handlersByEvent.get("tool_result") ?? [];
 		if (handlers.length === 0) return undefined;
 
@@ -684,7 +707,11 @@ export class ExtensionRunner {
 		};
 	}
 
-	async emitToolCall(event: ToolCallEvent): Promise<ToolCallEventResult | undefined> {
+	emitToolCall(event: ToolCallEvent): Promise<ToolCallEventResult | undefined> {
+		return this.#runWithEmissionAuthority(() => this.#emitToolCall(event));
+	}
+
+	async #emitToolCall(event: ToolCallEvent): Promise<ToolCallEventResult | undefined> {
 		const handlers = this.#handlersByEvent.get("tool_call") ?? [];
 		if (handlers.length === 0) return undefined;
 
@@ -717,15 +744,15 @@ export class ExtensionRunner {
 		return result;
 	}
 
-	async emitUserBash(event: UserBashEvent): Promise<UserBashEventResult | undefined> {
-		return this.emitUserEvent<UserBashEventResult>(event, "user_bash");
+	emitUserBash(event: UserBashEvent): Promise<UserBashEventResult | undefined> {
+		return this.#runWithEmissionAuthority(() => this.#emitUserEvent<UserBashEventResult>(event, "user_bash"));
 	}
 
-	async emitUserPython(event: UserPythonEvent): Promise<UserPythonEventResult | undefined> {
-		return this.emitUserEvent<UserPythonEventResult>(event, "user_python");
+	emitUserPython(event: UserPythonEvent): Promise<UserPythonEventResult | undefined> {
+		return this.#runWithEmissionAuthority(() => this.#emitUserEvent<UserPythonEventResult>(event, "user_python"));
 	}
 
-	private async emitUserEvent<R>(
+	async #emitUserEvent<R>(
 		event: UserBashEvent | UserPythonEvent,
 		eventName: "user_bash" | "user_python",
 	): Promise<R | undefined> {
@@ -744,7 +771,18 @@ export class ExtensionRunner {
 		return undefined;
 	}
 
-	async emitResourcesDiscover(
+	emitResourcesDiscover(
+		cwd: string,
+		reason: ResourcesDiscoverEvent["reason"],
+	): Promise<{
+		skillPaths: Array<{ path: string; extensionPath: string }>;
+		promptPaths: Array<{ path: string; extensionPath: string }>;
+		themePaths: Array<{ path: string; extensionPath: string }>;
+	}> {
+		return this.#runWithEmissionAuthority(() => this.#emitResourcesDiscover(cwd, reason));
+	}
+
+	async #emitResourcesDiscover(
 		cwd: string,
 		reason: ResourcesDiscoverEvent["reason"],
 	): Promise<{
@@ -779,7 +817,15 @@ export class ExtensionRunner {
 	}
 
 	/** Emit input event. Transforms chain, "handled" short-circuits. */
-	async emitInput(
+	emitInput(
+		text: string,
+		images: ImageContent[] | undefined,
+		source: "interactive" | "rpc" | "extension",
+	): Promise<InputEventResult> {
+		return this.#runWithEmissionAuthority(() => this.#emitInput(text, images, source));
+	}
+
+	async #emitInput(
 		text: string,
 		images: ImageContent[] | undefined,
 		source: "interactive" | "rpc" | "extension",
@@ -806,7 +852,11 @@ export class ExtensionRunner {
 		return currentText !== text || currentImages !== images ? { text: currentText, images: currentImages } : {};
 	}
 
-	async emitContext(messages: AgentMessage[]): Promise<AgentMessage[]> {
+	emitContext(messages: AgentMessage[]): Promise<AgentMessage[]> {
+		return this.#runWithEmissionAuthority(() => this.#emitContext(messages));
+	}
+
+	async #emitContext(messages: AgentMessage[]): Promise<AgentMessage[]> {
 		const handlers = this.#handlersByEvent.get("context") ?? [];
 		if (handlers.length === 0) return messages;
 
@@ -833,7 +883,11 @@ export class ExtensionRunner {
 		return currentMessages;
 	}
 
-	async emitBeforeProviderRequest(payload: unknown): Promise<BeforeProviderRequestEventResult> {
+	emitBeforeProviderRequest(payload: unknown): Promise<BeforeProviderRequestEventResult> {
+		return this.#runWithEmissionAuthority(() => this.#emitBeforeProviderRequest(payload));
+	}
+
+	async #emitBeforeProviderRequest(payload: unknown): Promise<BeforeProviderRequestEventResult> {
 		const handlers = this.#handlersByEvent.get("before_provider_request") ?? [];
 		if (handlers.length === 0) return payload;
 
@@ -854,7 +908,11 @@ export class ExtensionRunner {
 		return currentPayload;
 	}
 
-	async emitAfterProviderResponse(response: ProviderResponseMetadata, _model?: Model): Promise<void> {
+	emitAfterProviderResponse(response: ProviderResponseMetadata, _model?: Model): Promise<void> {
+		return this.#runWithEmissionAuthority(() => this.#emitAfterProviderResponse(response, _model));
+	}
+
+	async #emitAfterProviderResponse(response: ProviderResponseMetadata, _model?: Model): Promise<void> {
 		const handlers = this.#handlersByEvent.get("after_provider_response") ?? [];
 		if (handlers.length === 0) return;
 
@@ -872,7 +930,15 @@ export class ExtensionRunner {
 		}
 	}
 
-	async emitBeforeAgentStart(
+	emitBeforeAgentStart(
+		prompt: string,
+		images: ImageContent[] | undefined,
+		systemPrompt: string[],
+	): Promise<BeforeAgentStartCombinedResult | undefined> {
+		return this.#runWithEmissionAuthority(() => this.#emitBeforeAgentStart(prompt, images, systemPrompt));
+	}
+
+	async #emitBeforeAgentStart(
 		prompt: string,
 		images: ImageContent[] | undefined,
 		systemPrompt: string[],
