@@ -2584,89 +2584,126 @@ export class AcpAgent implements Agent {
 		extensionRunner.initialize(
 			{
 				sendMessage: (message, options) => {
-					record.session.sendCustomMessage(message, options).catch((error: unknown) => {
-						logger.warn("ACP extension sendMessage failed", { error });
-					});
+					record.session.runExtensionRuntimeAction(() =>
+						record.session.sendCustomMessage(message, options).catch((error: unknown) => {
+							logger.warn("ACP extension sendMessage failed", { error });
+						}),
+					);
 				},
 				sendUserMessage: (content, options) => {
-					record.session.sendUserMessage(content, options).catch((error: unknown) => {
-						logger.warn("ACP extension sendUserMessage failed", { error });
-					});
+					record.session.runExtensionRuntimeAction(() =>
+						record.session.sendUserMessage(content, options).catch((error: unknown) => {
+							logger.warn("ACP extension sendUserMessage failed", { error });
+						}),
+					);
 				},
 				appendEntry: (customType, data) => {
-					record.session.sessionManager.appendCustomEntry(customType, data);
+					record.session.runExtensionRuntimeAction(() =>
+						record.session.sessionManager.appendCustomEntry(customType, data),
+					);
 				},
 				setLabel: (targetId, label) => {
-					record.session.sessionManager.appendLabelChange(targetId, label);
+					record.session.runExtensionRuntimeAction(() =>
+						record.session.sessionManager.appendLabelChange(targetId, label),
+					);
 				},
 				getActiveTools: () => record.session.getActiveToolNames(),
 				getAllTools: () => record.session.getAllToolNames(),
-				setActiveTools: toolNames => record.session.setActiveToolsByName(toolNames),
+				setActiveTools: toolNames =>
+					record.session.runExtensionRuntimeAction(() => record.session.setActiveToolsByName(toolNames)),
 				getCommands: () => getSessionSlashCommands(record.session),
-				setModel: async model => {
-					const apiKey = await record.session.modelRegistry.getApiKey(model);
-					if (!apiKey) {
-						return false;
-					}
-					await record.session.setModel(model);
-					return true;
-				},
+				setModel: model =>
+					record.session.runExtensionRuntimeAction(async () => {
+						const apiKey = await record.session.modelRegistry.getApiKey(model);
+						if (!apiKey) {
+							return false;
+						}
+						await record.session.setModel(model);
+						return true;
+					}),
 				getThinkingLevel: () => record.session.thinkingLevel,
-				setThinkingLevel: (level, persist) => record.session.setThinkingLevel(level, persist),
+				setThinkingLevel: (level, persist) => {
+					record.session.runExtensionRuntimeAction(() => record.session.setThinkingLevel(level, persist));
+				},
 				getThinkingVisibility: () => record.session.getThinkingVisibility(),
-				setThinkingVisibility: (visibility, persist) => record.session.setThinkingVisibility(visibility, persist),
-				cycleThinkingLevel: () => record.session.cycleThinkingLevel(),
-				cycleThinkingLevelForControl: () => record.session.cycleThinkingLevelForControl(),
-				setThinkingLevelForControl: (level, persist) => record.session.setThinkingLevelForControl(level, persist),
+				setThinkingVisibility: (visibility, persist) => {
+					record.session.runExtensionRuntimeAction(() =>
+						record.session.setThinkingVisibility(visibility, persist),
+					);
+				},
+				cycleThinkingLevel: () =>
+					record.session.runExtensionRuntimeAction(() => record.session.cycleThinkingLevel()),
+				cycleThinkingLevelForControl: () =>
+					record.session.runExtensionRuntimeAction(() => record.session.cycleThinkingLevelForControl()),
+				setThinkingLevelForControl: (level, persist) =>
+					record.session.runExtensionRuntimeAction(() =>
+						record.session.setThinkingLevelForControl(level, persist),
+					),
 				setThinkingVisibilityForControl: (visibility, persist) =>
-					record.session.setThinkingVisibilityForControl(visibility, persist),
+					record.session.runExtensionRuntimeAction(() =>
+						record.session.setThinkingVisibilityForControl(visibility, persist),
+					),
 				setModelTemporaryForControl: (model, expectedSessionId) =>
-					record.session.setModelTemporaryForControl(model, expectedSessionId),
+					record.session.runExtensionRuntimeAction(() =>
+						record.session.setModelTemporaryForControl(model, expectedSessionId),
+					),
 				fetchUsageReportsForControl: () => record.session.fetchUsageReportsForControl(),
 				getThinkingScopeForControl: () => record.session.getThinkingScopeForControl(),
 				getSessionName: () => record.session.sessionManager.getSessionName(),
 				setSessionName: async name => {
-					await record.session.sessionManager.setSessionName(name, "user");
+					await record.session.runExtensionRuntimeAction(() =>
+						record.session.sessionManager.setSessionName(name, "user"),
+					);
 				},
 			},
 			{
 				getModel: () => record.session.model,
 				isIdle: () => !record.session.isStreaming,
 				abort: () => {
-					void record.session.abort();
+					record.session.runExtensionRuntimeAction(() => record.session.abort());
 				},
 				hasPendingMessages: () => record.session.queuedMessageCount > 0,
-				shutdown: () => {},
+				shutdown: () => {
+					record.session.runExtensionRuntimeAction(() => {});
+				},
 				getContextUsage: () => record.session.getContextUsage(),
 				getSystemPrompt: () => record.session.systemPrompt,
-				compact: instructionsOrOptions => runExtensionCompact(record.session, instructionsOrOptions),
+				compact: instructionsOrOptions =>
+					record.session.runExtensionRuntimeAction(() =>
+						runExtensionCompact(record.session, instructionsOrOptions),
+					),
 			},
 			{
 				getContextUsage: () => record.session.getContextUsage(),
 				waitForIdle: () => record.session.agent.waitForIdle(),
-				newSession: async options => {
-					const success = await record.session.newSession({ parentSession: options?.parentSession });
-					if (success && options?.setup) {
-						await options.setup(record.session.sessionManager);
-					}
-					return { cancelled: !success };
-				},
-				branch: async entryId => {
-					const result = await record.session.branch(entryId);
-					return { cancelled: result.cancelled };
-				},
-				navigateTree: async (targetId, options) => {
-					const result = await record.session.navigateTree(targetId, { summarize: options?.summarize });
-					return { cancelled: result.cancelled };
-				},
-				switchSession: async sessionPath => {
-					const success = await record.session.switchSession(sessionPath);
-					return { cancelled: !success };
-				},
-				reload: async () => {
-					await record.session.reload();
-				},
-				compact: instructionsOrOptions => runExtensionCompact(record.session, instructionsOrOptions),
+				newSession: options =>
+					record.session.runExtensionRuntimeAction(async () => {
+						const success = await record.session.newSession({ parentSession: options?.parentSession });
+						if (success && options?.setup) {
+							await options.setup(record.session.sessionManager);
+						}
+						return { cancelled: !success };
+					}),
+				branch: entryId =>
+					record.session.runExtensionRuntimeAction(async () => {
+						const result = await record.session.branch(entryId);
+						return { cancelled: result.cancelled };
+					}),
+				navigateTree: (targetId, options) =>
+					record.session.runExtensionRuntimeAction(async () => {
+						const result = await record.session.navigateTree(targetId, { summarize: options?.summarize });
+						return { cancelled: result.cancelled };
+					}),
+				switchSession: sessionPath =>
+					record.session.runExtensionRuntimeAction(async () => {
+						const success = await record.session.switchSession(sessionPath);
+						return { cancelled: !success };
+					}),
+				reload: () => record.session.runExtensionRuntimeAction(() => record.session.reload()),
+				compact: instructionsOrOptions =>
+					record.session.runExtensionRuntimeAction(() =>
+						runExtensionCompact(record.session, instructionsOrOptions),
+					),
 			},
 			// Per-session getter: `record.session.sessionId` reads through to
 			// `sessionManager.getSessionId()` (it's a getter, not a field), so an

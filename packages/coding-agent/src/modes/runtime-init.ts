@@ -37,140 +37,108 @@ export async function initializeExtensions(session: AgentSession, options: Initi
 
 	const { reportSendError, reportRuntimeError, onShutdown, uiContext } = options;
 	const shutdown = onShutdown ?? (() => {});
-	const assertMutationAllowed = () => session.assertExtensionRuntimeActionAllowed();
 
 	runner.initialize(
 		// ExtensionActions
 		{
 			sendMessage: (message, sendOptions) => {
-				assertMutationAllowed();
-				session.sendCustomMessage(message, sendOptions).catch(e => {
-					reportSendError("extension_send", e instanceof Error ? e : new Error(String(e)));
-				});
+				session.runExtensionRuntimeAction(() =>
+					session.sendCustomMessage(message, sendOptions).catch(e => {
+						reportSendError("extension_send", e instanceof Error ? e : new Error(String(e)));
+					}),
+				);
 			},
 			sendUserMessage: (content, sendOptions) => {
-				assertMutationAllowed();
-				session.sendUserMessage(content, sendOptions).catch(e => {
-					reportSendError("extension_send_user", e instanceof Error ? e : new Error(String(e)));
-				});
+				session.runExtensionRuntimeAction(() =>
+					session.sendUserMessage(content, sendOptions).catch(e => {
+						reportSendError("extension_send_user", e instanceof Error ? e : new Error(String(e)));
+					}),
+				);
 			},
 			appendEntry: (customType, data) => {
-				assertMutationAllowed();
-				session.sessionManager.appendCustomEntry(customType, data);
+				session.runExtensionRuntimeAction(() => session.sessionManager.appendCustomEntry(customType, data));
 			},
 			setLabel: (targetId, label) => {
-				assertMutationAllowed();
-				session.sessionManager.appendLabelChange(targetId, label);
+				session.runExtensionRuntimeAction(() => session.sessionManager.appendLabelChange(targetId, label));
 			},
 			getActiveTools: () => session.getActiveToolNames(),
 			getAllTools: () => session.getAllToolNames(),
-			setActiveTools: (toolNames: string[]) => {
-				assertMutationAllowed();
-				return session.setActiveToolsByName(toolNames);
-			},
+			setActiveTools: toolNames => session.runExtensionRuntimeAction(() => session.setActiveToolsByName(toolNames)),
 			getCommands: () => getSessionSlashCommands(session),
-			setModel: model => {
-				assertMutationAllowed();
-				return runExtensionSetModel(session, model);
-			},
+			setModel: model => session.runExtensionRuntimeAction(() => runExtensionSetModel(session, model)),
 			getThinkingLevel: () => session.thinkingLevel,
 			setThinkingLevel: (level, persist) => {
-				assertMutationAllowed();
-				session.setThinkingLevel(level, persist);
+				session.runExtensionRuntimeAction(() => session.setThinkingLevel(level, persist));
 			},
 			getThinkingVisibility: () => session.getThinkingVisibility(),
 			setThinkingVisibility: (visibility, persist) => {
-				assertMutationAllowed();
-				session.setThinkingVisibility(visibility, persist);
+				session.runExtensionRuntimeAction(() => session.setThinkingVisibility(visibility, persist));
 			},
-			cycleThinkingLevel: () => {
-				assertMutationAllowed();
-				return session.cycleThinkingLevel();
-			},
-			cycleThinkingLevelForControl: () => {
-				assertMutationAllowed();
-				return session.cycleThinkingLevelForControl();
-			},
-			setThinkingLevelForControl: (level, persist) => {
-				assertMutationAllowed();
-				return session.setThinkingLevelForControl(level, persist);
-			},
-			setThinkingVisibilityForControl: (visibility, persist) => {
-				assertMutationAllowed();
-				return session.setThinkingVisibilityForControl(visibility, persist);
-			},
-			setModelTemporaryForControl: (model, expectedSessionId) => {
-				assertMutationAllowed();
-				return session.setModelTemporaryForControl(model, expectedSessionId);
-			},
+			cycleThinkingLevel: () => session.runExtensionRuntimeAction(() => session.cycleThinkingLevel()),
+			cycleThinkingLevelForControl: () =>
+				session.runExtensionRuntimeAction(() => session.cycleThinkingLevelForControl()),
+			setThinkingLevelForControl: (level, persist) =>
+				session.runExtensionRuntimeAction(() => session.setThinkingLevelForControl(level, persist)),
+			setThinkingVisibilityForControl: (visibility, persist) =>
+				session.runExtensionRuntimeAction(() => session.setThinkingVisibilityForControl(visibility, persist)),
+			setModelTemporaryForControl: (model, expectedSessionId) =>
+				session.runExtensionRuntimeAction(() => session.setModelTemporaryForControl(model, expectedSessionId)),
 			fetchUsageReportsForControl: () => session.fetchUsageReportsForControl(),
 			getThinkingScopeForControl: () => session.getThinkingScopeForControl(),
 			getSessionName: () => session.sessionManager.getSessionName(),
 			setSessionName: async name => {
-				assertMutationAllowed();
-				await session.sessionManager.setSessionName(name, "user");
+				await session.runExtensionRuntimeAction(() => session.sessionManager.setSessionName(name, "user"));
 			},
 		},
 		// ExtensionContextActions
 		{
 			getModel: () => session.model,
 			isIdle: () => !session.isStreaming,
-			abort: () => {
-				assertMutationAllowed();
-				return session.abort();
-			},
+			abort: () => session.runExtensionRuntimeAction(() => session.abort()),
 			hasPendingMessages: () => session.queuedMessageCount > 0,
 			shutdown: () => {
-				assertMutationAllowed();
-				shutdown();
+				session.runExtensionRuntimeAction(shutdown);
 			},
 			getContextUsage: () => session.getContextUsage(),
 			getSystemPrompt: () => session.systemPrompt,
 			getWorkflowGate: () => session.getWorkflowGateEmitter(),
-			compact: instructionsOrOptions => {
-				assertMutationAllowed();
-				return runExtensionCompact(session, instructionsOrOptions);
-			},
+			compact: instructionsOrOptions =>
+				session.runExtensionRuntimeAction(() => runExtensionCompact(session, instructionsOrOptions)),
 		},
 		// ExtensionCommandContextActions — commands invokable via prompt("/command")
 		{
 			getContextUsage: () => session.getContextUsage(),
 			waitForIdle: () => session.agent.waitForIdle(),
-			newSession: async newOptions => {
-				assertMutationAllowed();
-				const success = await session.newSession({ parentSession: newOptions?.parentSession });
-				if (success && newOptions?.setup) {
-					await newOptions.setup(session.sessionManager);
-				}
-				return { cancelled: !success };
-			},
-			branch: async entryId => {
-				assertMutationAllowed();
-				const result = await session.branch(entryId);
-				return { cancelled: result.cancelled };
-			},
-			navigateTree: async (targetId, navOptions) => {
-				assertMutationAllowed();
-				const result = await session.navigateTree(targetId, { summarize: navOptions?.summarize });
-				return { cancelled: result.cancelled };
-			},
-			switchSession: async sessionPath => {
-				assertMutationAllowed();
-				const success = await session.switchSession(sessionPath);
-				return { cancelled: !success };
-			},
-			reload: async () => {
-				assertMutationAllowed();
-				await session.reload();
-			},
-			compact: instructionsOrOptions => {
-				assertMutationAllowed();
-				return runExtensionCompact(session, instructionsOrOptions);
-			},
+			newSession: newOptions =>
+				session.runExtensionRuntimeAction(async () => {
+					const success = await session.newSession({ parentSession: newOptions?.parentSession });
+					if (success && newOptions?.setup) {
+						await newOptions.setup(session.sessionManager);
+					}
+					return { cancelled: !success };
+				}),
+			branch: entryId =>
+				session.runExtensionRuntimeAction(async () => {
+					const result = await session.branch(entryId);
+					return { cancelled: result.cancelled };
+				}),
+			navigateTree: (targetId, navOptions) =>
+				session.runExtensionRuntimeAction(async () => {
+					const result = await session.navigateTree(targetId, { summarize: navOptions?.summarize });
+					return { cancelled: result.cancelled };
+				}),
+			switchSession: sessionPath =>
+				session.runExtensionRuntimeAction(async () => {
+					const success = await session.switchSession(sessionPath);
+					return { cancelled: !success };
+				}),
+			reload: () => session.runExtensionRuntimeAction(() => session.reload()),
+			compact: instructionsOrOptions =>
+				session.runExtensionRuntimeAction(() => runExtensionCompact(session, instructionsOrOptions)),
 		},
 		uiContext,
 	);
 
 	runner.onError(reportRuntimeError);
-	await runner.emit({ type: "session_start" });
+	await session.emitExtensionLifecycleEvent(() => runner.emit({ type: "session_start" }));
 }

@@ -18,6 +18,7 @@ import { TtsrManager } from "@gajae-code/coding-agent/export/ttsr";
 import type { ExtensionRunner } from "@gajae-code/coding-agent/extensibility/extensions/runner";
 import type {
 	ExtensionActions,
+	ExtensionCommandContextActions,
 	ExtensionContextActions,
 } from "@gajae-code/coding-agent/extensibility/extensions/types";
 import { AgentSession } from "@gajae-code/coding-agent/session/agent-session";
@@ -428,6 +429,151 @@ describe("AgentSession concurrent prompt guard", () => {
 		});
 	});
 
+	it("drains unawaited model, tool, and message mutations before switching sessions", async () => {
+		const model = getBundledModel("anthropic", "claude-sonnet-4-5")!;
+		const heldActions = Promise.withResolvers<void>();
+		const actionsStarted = Promise.withResolvers<void>();
+		const mutationSessionIds: string[] = [];
+		let startedActionCount = 0;
+		let actions: ExtensionActions | undefined;
+		const holdAction = (): Promise<void> => {
+			mutationSessionIds.push(session.sessionId);
+			startedActionCount++;
+			if (startedActionCount === 3) actionsStarted.resolve();
+			return heldActions.promise;
+		};
+		const extensionRunner = {
+			hasHandlers: vi.fn((eventType: string) => eventType === "session_before_switch"),
+			emit: vi.fn(async (event: { type: string }) => {
+				if (event.type !== "session_before_switch") return;
+				if (!actions) throw new Error("Extension actions were not initialized");
+				actions.setActiveTools(["held-tool"]);
+				actions.setModel(model);
+				actions.sendUserMessage("held message", { deliverAs: "steer" });
+			}),
+			initialize: vi.fn((capturedActions: ExtensionActions) => {
+				actions = capturedActions;
+			}),
+			onError: vi.fn(),
+		} as unknown as ExtensionRunner;
+		const currentSessionManager = await createPersistedTransitionSession(extensionRunner);
+		const originalSessionId = currentSessionManager.getSessionId();
+		const target = await createTransitionTargetSession("target session B");
+		vi.spyOn(session, "setActiveToolsByName").mockImplementation(holdAction);
+		vi.spyOn(session, "setModel").mockImplementation(holdAction);
+		vi.spyOn(session, "sendUserMessage").mockImplementation(holdAction);
+
+		await initializeExtensions(session, {
+			reportSendError: () => {},
+			reportRuntimeError: () => {},
+		});
+		const switching = session.switchSession(target.sessionFile);
+		await actionsStarted.promise;
+		let didCommit = false;
+		void switching.then(() => {
+			didCommit = true;
+		});
+		await Bun.sleep(0);
+
+		expect(didCommit).toBe(false);
+		expect(session.sessionId).toBe(originalSessionId);
+		expect(mutationSessionIds).toEqual([originalSessionId, originalSessionId, originalSessionId]);
+
+		heldActions.resolve();
+		expect(await switching).toBe(true);
+		expect(session.sessionId).toBe(target.sessionId);
+	});
+
+	it("rejects delayed session_start mutations after a successor session commits", async () => {
+		const model = getBundledModel("anthropic", "claude-sonnet-4-5")!;
+		const releaseStaleMutations = Promise.withResolvers<void>();
+		let actions: ExtensionActions | undefined;
+		let contextActions: ExtensionContextActions | undefined;
+		let commandActions: ExtensionCommandContextActions | undefined;
+		let staleMutations: Promise<PromiseSettledResult<unknown>[]> | undefined;
+		let shutdownCalls = 0;
+		const extensionRunner = {
+			hasHandlers: vi.fn(() => false),
+			emit: vi.fn(async (event: { type: string }) => {
+				if (event.type !== "session_start") return;
+				if (!actions || !contextActions || !commandActions) {
+					throw new Error("Extension actions were not initialized");
+				}
+				staleMutations = (async () => {
+					await releaseStaleMutations.promise;
+					return Promise.allSettled([
+						Promise.resolve().then(() =>
+							actions!.sendMessage({ customType: "stale", content: "stale", display: true }),
+						),
+						Promise.resolve().then(() => actions!.sendUserMessage("stale", { deliverAs: "steer" })),
+						Promise.resolve().then(() => actions!.appendEntry("stale-entry", { session: "A" })),
+						Promise.resolve().then(() => actions!.setLabel("stale-entry", "stale")),
+						Promise.resolve().then(() => actions!.setActiveTools(["stale-tool"])),
+						Promise.resolve().then(() => actions!.setModel(model)),
+						Promise.resolve().then(() => actions!.setThinkingLevel(ThinkingLevel.High)),
+						Promise.resolve().then(() => actions!.setThinkingVisibility!("hidden")),
+						Promise.resolve().then(() => actions!.cycleThinkingLevel!()),
+						Promise.resolve().then(() => actions!.cycleThinkingLevelForControl!()),
+						Promise.resolve().then(() => actions!.setThinkingLevelForControl!(ThinkingLevel.High, true)),
+						Promise.resolve().then(() => actions!.setThinkingVisibilityForControl!("hidden", true)),
+						Promise.resolve().then(() => actions!.setModelTemporaryForControl!(model)),
+						Promise.resolve().then(() => actions!.setSessionName("stale session")),
+						Promise.resolve().then(() => contextActions!.abort()),
+						Promise.resolve().then(() => contextActions!.shutdown()),
+						Promise.resolve().then(() => contextActions!.compact()),
+						Promise.resolve().then(() => commandActions!.newSession()),
+						Promise.resolve().then(() => commandActions!.branch("stale-entry")),
+						Promise.resolve().then(() => commandActions!.navigateTree("stale-entry")),
+						Promise.resolve().then(() => commandActions!.switchSession("stale-session.jsonl")),
+						Promise.resolve().then(() => commandActions!.reload()),
+						Promise.resolve().then(() => commandActions!.compact()),
+					]);
+				})();
+			}),
+			initialize: vi.fn(
+				(
+					capturedActions: ExtensionActions,
+					capturedContextActions: ExtensionContextActions,
+					capturedCommandActions: ExtensionCommandContextActions,
+				) => {
+					actions = capturedActions;
+					contextActions = capturedContextActions;
+					commandActions = capturedCommandActions;
+				},
+			),
+			onError: vi.fn(),
+		} as unknown as ExtensionRunner;
+		await createPersistedTransitionSession(extensionRunner);
+		const target = await createTransitionTargetSession("target session B");
+
+		await initializeExtensions(session, {
+			reportSendError: () => {},
+			reportRuntimeError: () => {},
+			onShutdown: () => {
+				shutdownCalls++;
+			},
+		});
+		expect(await session.switchSession(target.sessionFile)).toBe(true);
+		const targetEntries = session.sessionManager.getEntries();
+		const targetMessages = [...session.messages];
+		const targetModelId = session.model?.id;
+		const targetThinkingLevel = session.thinkingLevel;
+		const targetQueuedMessages = session.getQueuedMessages();
+		const targetSessionName = session.sessionManager.getSessionName();
+
+		releaseStaleMutations.resolve();
+		const results = await staleMutations!;
+		expect(results).toHaveLength(23);
+		expect(results.every(result => result.status === "rejected")).toBe(true);
+		expect(shutdownCalls).toBe(0);
+		expect(session.sessionId).toBe(target.sessionId);
+		expect(session.sessionManager.getEntries()).toEqual(targetEntries);
+		expect(session.messages).toEqual(targetMessages);
+		expect(session.model?.id).toBe(targetModelId);
+		expect(session.thinkingLevel).toBe(targetThinkingLevel);
+		expect(session.getQueuedMessages()).toEqual(targetQueuedMessages);
+		expect(session.sessionManager.getSessionName()).toBe(targetSessionName);
+	});
 	it("expires timed-out before-switch runtime authority before stale handlers reach the successor", async () => {
 		const model = getBundledModel("anthropic", "claude-sonnet-4-5")!;
 		const staleModel = { ...model, id: "stale-extension-model" };

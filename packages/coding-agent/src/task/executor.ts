@@ -1500,60 +1500,81 @@ export async function runSubprocess(options: ExecutorOptions): Promise<SingleRes
 				extensionRunner.initialize(
 					{
 						sendMessage: (message, options) => {
-							const sendPromise = session.sendCustomMessage(message, options).catch(e => {
-								logger.error("Extension sendMessage failed", {
-									error: e instanceof Error ? e.message : String(e),
-								});
-							});
+							const sendPromise = session.runExtensionRuntimeAction(() =>
+								session.sendCustomMessage(message, options).catch(e => {
+									logger.error("Extension sendMessage failed", {
+										error: e instanceof Error ? e.message : String(e),
+									});
+								}),
+							);
 							pendingExtensionMessages.push(sendPromise);
 						},
 						sendUserMessage: (content, options) => {
-							const sendPromise = session.sendUserMessage(content, options).catch(e => {
-								logger.error("Extension sendUserMessage failed", {
-									error: e instanceof Error ? e.message : String(e),
-								});
-							});
+							const sendPromise = session.runExtensionRuntimeAction(() =>
+								session.sendUserMessage(content, options).catch(e => {
+									logger.error("Extension sendUserMessage failed", {
+										error: e instanceof Error ? e.message : String(e),
+									});
+								}),
+							);
 							pendingExtensionMessages.push(sendPromise);
 						},
 						appendEntry: (customType, data) => {
-							session.sessionManager.appendCustomEntry(customType, data);
+							session.runExtensionRuntimeAction(() =>
+								session.sessionManager.appendCustomEntry(customType, data),
+							);
 						},
 						setLabel: (targetId, label) => {
-							session.sessionManager.appendLabelChange(targetId, label);
+							session.runExtensionRuntimeAction(() => session.sessionManager.appendLabelChange(targetId, label));
 						},
 						getActiveTools: () => session.getActiveToolNames(),
 						getAllTools: () => session.getAllToolNames(),
 						setActiveTools: (toolNames: string[]) =>
-							session.setActiveToolsByName(toolNames.filter(name => !parentOwnedToolNames.has(name))),
+							session.runExtensionRuntimeAction(() =>
+								session.setActiveToolsByName(toolNames.filter(name => !parentOwnedToolNames.has(name))),
+							),
 						getCommands: () => getSessionSlashCommands(session),
-						setModel: model => runExtensionSetModel(session, model),
+						setModel: model => session.runExtensionRuntimeAction(() => runExtensionSetModel(session, model)),
 						getThinkingLevel: () => session.thinkingLevel,
-						setThinkingLevel: (level, persist) => session.setThinkingLevel(level, persist),
+						setThinkingLevel: (level, persist) => {
+							session.runExtensionRuntimeAction(() => session.setThinkingLevel(level, persist));
+						},
 						getThinkingVisibility: () => session.getThinkingVisibility(),
-						setThinkingVisibility: (visibility, persist) => session.setThinkingVisibility(visibility, persist),
-						cycleThinkingLevel: () => session.cycleThinkingLevel(),
-						cycleThinkingLevelForControl: () => session.cycleThinkingLevelForControl(),
-						setThinkingLevelForControl: (level, persist) => session.setThinkingLevelForControl(level, persist),
+						setThinkingVisibility: (visibility, persist) => {
+							session.runExtensionRuntimeAction(() => session.setThinkingVisibility(visibility, persist));
+						},
+						cycleThinkingLevel: () => session.runExtensionRuntimeAction(() => session.cycleThinkingLevel()),
+						cycleThinkingLevelForControl: () =>
+							session.runExtensionRuntimeAction(() => session.cycleThinkingLevelForControl()),
+						setThinkingLevelForControl: (level, persist) =>
+							session.runExtensionRuntimeAction(() => session.setThinkingLevelForControl(level, persist)),
 						setThinkingVisibilityForControl: (visibility, persist) =>
-							session.setThinkingVisibilityForControl(visibility, persist),
+							session.runExtensionRuntimeAction(() =>
+								session.setThinkingVisibilityForControl(visibility, persist),
+							),
 						setModelTemporaryForControl: (model, expectedSessionId) =>
-							session.setModelTemporaryForControl(model, expectedSessionId),
+							session.runExtensionRuntimeAction(() =>
+								session.setModelTemporaryForControl(model, expectedSessionId),
+							),
 						fetchUsageReportsForControl: () => session.fetchUsageReportsForControl(),
 						getThinkingScopeForControl: () => session.getThinkingScopeForControl(),
 						getSessionName: () => session.sessionManager.getSessionName(),
 						setSessionName: async name => {
-							await session.sessionManager.setSessionName(name, "user");
+							await session.runExtensionRuntimeAction(() => session.sessionManager.setSessionName(name, "user"));
 						},
 					},
 					{
 						getModel: () => session.model,
 						isIdle: () => !session.isStreaming,
-						abort: () => session.abort(),
+						abort: () => session.runExtensionRuntimeAction(() => session.abort()),
 						hasPendingMessages: () => session.queuedMessageCount > 0,
-						shutdown: () => {},
+						shutdown: () => {
+							session.runExtensionRuntimeAction(() => {});
+						},
 						getContextUsage: () => session.getContextUsage(),
 						getSystemPrompt: () => session.systemPrompt,
-						compact: instructionsOrOptions => runExtensionCompact(session, instructionsOrOptions),
+						compact: instructionsOrOptions =>
+							session.runExtensionRuntimeAction(() => runExtensionCompact(session, instructionsOrOptions)),
 					},
 				);
 				extensionRunner.onError(err => {

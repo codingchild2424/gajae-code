@@ -101,172 +101,206 @@ export class ExtensionUiController {
 		const actions: ExtensionActions = {
 			sendMessage: (message, options) => {
 				const wasStreaming = this.ctx.session.isStreaming;
-				this.ctx.session
-					.sendCustomMessage(message, options)
-					.then(() => this.#applyCustomMessageDisplay(wasStreaming, message.display))
-					.catch((err: unknown) => {
-						this.ctx.showError(
-							`Extension sendMessage failed: ${err instanceof Error ? err.message : String(err)}`,
-						);
-					});
+				this.ctx.session.runExtensionRuntimeAction(() =>
+					this.ctx.session
+						.sendCustomMessage(message, options)
+						.then(() => this.#applyCustomMessageDisplay(wasStreaming, message.display))
+						.catch((err: unknown) => {
+							this.ctx.showError(
+								`Extension sendMessage failed: ${err instanceof Error ? err.message : String(err)}`,
+							);
+						}),
+				);
 			},
 			sendUserMessage: this.#sendExtensionUserMessage,
 			appendEntry: (customType, data) => {
-				this.ctx.sessionManager.appendCustomEntry(customType, data);
+				this.ctx.session.runExtensionRuntimeAction(() =>
+					this.ctx.sessionManager.appendCustomEntry(customType, data),
+				);
 			},
 			setLabel: (targetId, label) => {
-				this.ctx.sessionManager.appendLabelChange(targetId, label);
+				this.ctx.session.runExtensionRuntimeAction(() =>
+					this.ctx.sessionManager.appendLabelChange(targetId, label),
+				);
 			},
 			getActiveTools: () => this.ctx.session.getActiveToolNames(),
 			getAllTools: () => this.ctx.session.getAllToolNames(),
-			setActiveTools: toolNames => this.ctx.session.setActiveToolsByName(toolNames),
-			setModel: async model => {
-				const key = await this.ctx.session.modelRegistry.getApiKey(model);
-				if (!key) return false;
-				await this.ctx.session.setModel(model);
-				return true;
-			},
+			setActiveTools: toolNames =>
+				this.ctx.session.runExtensionRuntimeAction(() => this.ctx.session.setActiveToolsByName(toolNames)),
+			setModel: model =>
+				this.ctx.session.runExtensionRuntimeAction(async () => {
+					const key = await this.ctx.session.modelRegistry.getApiKey(model);
+					if (!key) return false;
+					await this.ctx.session.setModel(model);
+					return true;
+				}),
 			getThinkingLevel: () => this.ctx.session.thinkingLevel,
-			setThinkingLevel: (level, persist) => this.ctx.session.setThinkingLevel(level, persist),
+			setThinkingLevel: (level, persist) => {
+				this.ctx.session.runExtensionRuntimeAction(() => this.ctx.session.setThinkingLevel(level, persist));
+			},
 			getThinkingVisibility: () => this.ctx.session.getThinkingVisibility(),
-			setThinkingVisibility: (visibility, persist) => this.ctx.session.setThinkingVisibility(visibility, persist),
-			cycleThinkingLevel: () => this.ctx.session.cycleThinkingLevel(),
-			cycleThinkingLevelForControl: () => this.ctx.session.cycleThinkingLevelForControl(),
-			setThinkingLevelForControl: (level, persist) => this.ctx.session.setThinkingLevelForControl(level, persist),
+			setThinkingVisibility: (visibility, persist) => {
+				this.ctx.session.runExtensionRuntimeAction(() =>
+					this.ctx.session.setThinkingVisibility(visibility, persist),
+				);
+			},
+			cycleThinkingLevel: () =>
+				this.ctx.session.runExtensionRuntimeAction(() => this.ctx.session.cycleThinkingLevel()),
+			cycleThinkingLevelForControl: () =>
+				this.ctx.session.runExtensionRuntimeAction(() => this.ctx.session.cycleThinkingLevelForControl()),
+			setThinkingLevelForControl: (level, persist) =>
+				this.ctx.session.runExtensionRuntimeAction(() =>
+					this.ctx.session.setThinkingLevelForControl(level, persist),
+				),
 			setThinkingVisibilityForControl: (visibility, persist) =>
-				this.ctx.session.setThinkingVisibilityForControl(visibility, persist),
+				this.ctx.session.runExtensionRuntimeAction(() =>
+					this.ctx.session.setThinkingVisibilityForControl(visibility, persist),
+				),
 			setModelTemporaryForControl: (model, expectedSessionId) =>
-				this.ctx.session.setModelTemporaryForControl(model, expectedSessionId),
+				this.ctx.session.runExtensionRuntimeAction(() =>
+					this.ctx.session.setModelTemporaryForControl(model, expectedSessionId),
+				),
 			fetchUsageReportsForControl: () => this.ctx.session.fetchUsageReportsForControl(),
 			getThinkingScopeForControl: () => this.ctx.session.getThinkingScopeForControl(),
 			getCommands: () => getSessionSlashCommands(this.ctx.session),
 			getSessionName: () => this.ctx.sessionManager.getSessionName(),
-			setSessionName: name => this.#updateSessionName(name),
+			setSessionName: name => this.ctx.session.runExtensionRuntimeAction(() => this.#updateSessionName(name)),
 		};
 		const contextActions: ExtensionContextActions = {
 			getModel: () => this.ctx.session.model,
 			isIdle: () => !this.ctx.session.isStreaming,
-			abort: () => this.ctx.session.abort(),
+			abort: () => this.ctx.session.runExtensionRuntimeAction(() => this.ctx.session.abort()),
 			hasPendingMessages: () => this.ctx.session.queuedMessageCount > 0,
 			shutdown: () => {
 				// Defer the actual teardown to the main loop, which calls
 				// `checkShutdownRequested()` at idle boundaries so any queued
 				// steering / follow-up messages drain first (see issue #1020).
-				this.ctx.shutdownRequested = true;
+				this.ctx.session.runExtensionRuntimeAction(() => {
+					this.ctx.shutdownRequested = true;
+				});
 			},
 			getContextUsage: () => this.ctx.session.getContextUsage(),
-			compact: instructionsOrOptions => this.#compactSession(instructionsOrOptions),
+			compact: instructionsOrOptions =>
+				this.ctx.session.runExtensionRuntimeAction(() => this.#compactSession(instructionsOrOptions)),
 			getSystemPrompt: () => this.ctx.session.systemPrompt,
 		};
 		const commandActions: ExtensionCommandContextActions = {
 			getContextUsage: () => this.ctx.session.getContextUsage(),
 			waitForIdle: () => this.ctx.session.agent.waitForIdle(),
-			reload: async () => {
-				const previousSessionId = this.ctx.sessionManager.getSessionId();
-				await this.ctx.session.reload();
-				const sessionIdentityChanged = previousSessionId !== this.ctx.sessionManager.getSessionId();
-				if (sessionIdentityChanged) this.ctx.resetIrcSidebarSession();
-				this.ctx.rebuildInitialMessages(sessionIdentityChanged ? "replace-identity" : "reconcile-same-transcript");
-				await this.ctx.reloadTodos();
-				this.ctx.showStatus("Reloaded session");
-			},
-			newSession: async options => {
-				// Stop any loading animation
-				if (this.ctx.loadingAnimation) {
-					this.ctx.loadingAnimation.stop();
-					this.ctx.loadingAnimation = undefined;
-				}
-				this.ctx.statusContainer.clear();
+			reload: () =>
+				this.ctx.session.runExtensionRuntimeAction(async () => {
+					const previousSessionId = this.ctx.sessionManager.getSessionId();
+					await this.ctx.session.reload();
+					const sessionIdentityChanged = previousSessionId !== this.ctx.sessionManager.getSessionId();
+					if (sessionIdentityChanged) this.ctx.resetIrcSidebarSession();
+					this.ctx.rebuildInitialMessages(
+						sessionIdentityChanged ? "replace-identity" : "reconcile-same-transcript",
+					);
+					await this.ctx.reloadTodos();
+					this.ctx.showStatus("Reloaded session");
+				}),
+			newSession: options =>
+				this.ctx.session.runExtensionRuntimeAction(async () => {
+					// Stop any loading animation
+					if (this.ctx.loadingAnimation) {
+						this.ctx.loadingAnimation.stop();
+						this.ctx.loadingAnimation = undefined;
+					}
+					this.ctx.statusContainer.clear();
 
-				// Create new session
-				this.clearExtensionTerminalInputListeners();
-				this.clearHookWidgets();
-				const success = await this.ctx.session.newSession({ parentSession: options?.parentSession });
-				if (!success) {
-					return { cancelled: true };
-				}
-				this.ctx.resetIrcSidebarSession();
+					// Create new session
+					this.clearExtensionTerminalInputListeners();
+					this.clearHookWidgets();
+					const success = await this.ctx.session.newSession({ parentSession: options?.parentSession });
+					if (!success) {
+						return { cancelled: true };
+					}
+					this.ctx.resetIrcSidebarSession();
 
-				setSessionTerminalTitle(this.ctx.sessionManager.getSessionName(), this.ctx.sessionManager.getCwd());
+					setSessionTerminalTitle(this.ctx.sessionManager.getSessionName(), this.ctx.sessionManager.getCwd());
 
-				// Call setup callback if provided
-				if (options?.setup) {
-					await options.setup(this.ctx.sessionManager);
-				}
+					// Call setup callback if provided
+					if (options?.setup) {
+						await options.setup(this.ctx.sessionManager);
+					}
 
-				// Reset and update status line
-				this.ctx.statusLine.invalidate();
-				this.ctx.statusLine.setSessionStartTime(Date.now());
-				this.ctx.updateEditorTopBorder();
-				this.ctx.ui.requestRender();
+					// Reset and update status line
+					this.ctx.statusLine.invalidate();
+					this.ctx.statusLine.setSessionStartTime(Date.now());
+					this.ctx.updateEditorTopBorder();
+					this.ctx.ui.requestRender();
 
-				// Clear UI state
-				prepareTranscriptRebuild(this.ctx.ui, "replace-identity");
-				this.ctx.chatContainer.clear();
-				this.ctx.pendingMessagesContainer.clear();
-				this.ctx.compactionQueuedMessages = [];
-				this.ctx.streamingComponent = undefined;
-				this.ctx.streamingMessage = undefined;
-				this.ctx.pendingTools.clear();
+					// Clear UI state
+					prepareTranscriptRebuild(this.ctx.ui, "replace-identity");
+					this.ctx.chatContainer.clear();
+					this.ctx.pendingMessagesContainer.clear();
+					this.ctx.compactionQueuedMessages = [];
+					this.ctx.streamingComponent = undefined;
+					this.ctx.streamingMessage = undefined;
+					this.ctx.pendingTools.clear();
 
-				this.ctx.chatContainer.addChild(
-					new Text(`${theme.fg("accent", `${theme.status.success} New session started`)}`, 1, 0),
-				);
-				await this.ctx.reloadTodos();
-				this.ctx.ui.requestRender();
+					this.ctx.chatContainer.addChild(
+						new Text(`${theme.fg("accent", `${theme.status.success} New session started`)}`, 1, 0),
+					);
+					await this.ctx.reloadTodos();
+					this.ctx.ui.requestRender();
 
-				return { cancelled: false };
-			},
-			branch: async entryId => {
-				const result = await this.ctx.session.branch(entryId);
-				if (result.cancelled) {
-					return { cancelled: true };
-				}
-				this.ctx.resetIrcSidebarSession();
+					return { cancelled: false };
+				}),
+			branch: entryId =>
+				this.ctx.session.runExtensionRuntimeAction(async () => {
+					const result = await this.ctx.session.branch(entryId);
+					if (result.cancelled) {
+						return { cancelled: true };
+					}
+					this.ctx.resetIrcSidebarSession();
 
-				// Update UI
-				this.ctx.rebuildInitialMessages("replace-identity");
-				await this.ctx.reloadTodos();
-				this.ctx.editor.setText(result.selectedText);
-				this.ctx.showStatus("Branched to new session");
+					// Update UI
+					this.ctx.rebuildInitialMessages("replace-identity");
+					await this.ctx.reloadTodos();
+					this.ctx.editor.setText(result.selectedText);
+					this.ctx.showStatus("Branched to new session");
 
-				return { cancelled: false };
-			},
-			navigateTree: async (targetId, options) => {
-				const result = await this.ctx.session.navigateTree(targetId, { summarize: options?.summarize });
-				if (result.cancelled) {
-					return { cancelled: true };
-				}
+					return { cancelled: false };
+				}),
+			navigateTree: (targetId, options) =>
+				this.ctx.session.runExtensionRuntimeAction(async () => {
+					const result = await this.ctx.session.navigateTree(targetId, { summarize: options?.summarize });
+					if (result.cancelled) {
+						return { cancelled: true };
+					}
 
-				// Update UI
-				this.ctx.rebuildInitialMessages("reconcile-same-transcript");
-				await this.ctx.reloadTodos();
-				if (result.editorText && !this.ctx.editor.getText().trim()) {
-					this.ctx.editor.setText(result.editorText);
-				}
-				this.ctx.showStatus("Navigated to selected point");
+					// Update UI
+					this.ctx.rebuildInitialMessages("reconcile-same-transcript");
+					await this.ctx.reloadTodos();
+					if (result.editorText && !this.ctx.editor.getText().trim()) {
+						this.ctx.editor.setText(result.editorText);
+					}
+					this.ctx.showStatus("Navigated to selected point");
 
-				return { cancelled: false };
-			},
-			compact: async instructionsOrOptions => this.#handleInteractiveCompact(instructionsOrOptions),
-			switchSession: async sessionPath => {
-				const previousSessionId = this.ctx.sessionManager.getSessionId();
+					return { cancelled: false };
+				}),
+			compact: instructionsOrOptions =>
+				this.ctx.session.runExtensionRuntimeAction(() => this.#handleInteractiveCompact(instructionsOrOptions)),
+			switchSession: sessionPath =>
+				this.ctx.session.runExtensionRuntimeAction(async () => {
+					const previousSessionId = this.ctx.sessionManager.getSessionId();
 
-				this.clearHookWidgets();
-				const result = await this.ctx.session.switchSession(sessionPath);
-				if (!result) {
-					return { cancelled: true };
-				}
-				const switchingToDifferentSession = previousSessionId !== this.ctx.sessionManager.getSessionId();
-				if (switchingToDifferentSession) this.ctx.resetIrcSidebarSession();
+					this.clearHookWidgets();
+					const result = await this.ctx.session.switchSession(sessionPath);
+					if (!result) {
+						return { cancelled: true };
+					}
+					const switchingToDifferentSession = previousSessionId !== this.ctx.sessionManager.getSessionId();
+					if (switchingToDifferentSession) this.ctx.resetIrcSidebarSession();
 
-				setSessionTerminalTitle(this.ctx.sessionManager.getSessionName(), this.ctx.sessionManager.getCwd());
-				this.ctx.rebuildInitialMessages(
-					switchingToDifferentSession ? "replace-identity" : "reconcile-same-transcript",
-				);
-				await this.ctx.reloadTodos();
-				return { cancelled: false };
-			},
+					setSessionTerminalTitle(this.ctx.sessionManager.getSessionName(), this.ctx.sessionManager.getCwd());
+					this.ctx.rebuildInitialMessages(
+						switchingToDifferentSession ? "replace-identity" : "reconcile-same-transcript",
+					);
+					await this.ctx.reloadTodos();
+					return { cancelled: false };
+				}),
 		};
 
 		extensionRunner.initialize(actions, contextActions, commandActions, uiContext);
@@ -358,180 +392,214 @@ export class ExtensionUiController {
 		const actions: ExtensionActions = {
 			sendMessage: (message, options) => {
 				const wasStreaming = this.ctx.session.isStreaming;
-				this.ctx.session
-					.sendCustomMessage(message, options)
-					.then(() => this.#applyCustomMessageDisplay(wasStreaming, message.display))
-					.catch((err: unknown) => {
-						const errorText = `Extension sendMessage failed: ${err instanceof Error ? err.message : String(err)}`;
-						if (this.ctx.isBackgrounded) {
-							logger.error(errorText);
-							return;
-						}
-						this.ctx.showError(errorText);
-					});
+				this.ctx.session.runExtensionRuntimeAction(() =>
+					this.ctx.session
+						.sendCustomMessage(message, options)
+						.then(() => this.#applyCustomMessageDisplay(wasStreaming, message.display))
+						.catch((err: unknown) => {
+							const errorText = `Extension sendMessage failed: ${err instanceof Error ? err.message : String(err)}`;
+							if (this.ctx.isBackgrounded) {
+								logger.error(errorText);
+								return;
+							}
+							this.ctx.showError(errorText);
+						}),
+				);
 			},
 			sendUserMessage: this.#sendExtensionUserMessage,
 			appendEntry: (customType, data) => {
-				this.ctx.sessionManager.appendCustomEntry(customType, data);
+				this.ctx.session.runExtensionRuntimeAction(() =>
+					this.ctx.sessionManager.appendCustomEntry(customType, data),
+				);
 			},
 			setLabel: (targetId, label) => {
-				this.ctx.sessionManager.appendLabelChange(targetId, label);
+				this.ctx.session.runExtensionRuntimeAction(() =>
+					this.ctx.sessionManager.appendLabelChange(targetId, label),
+				);
 			},
 			getActiveTools: () => this.ctx.session.getActiveToolNames(),
 			getAllTools: () => this.ctx.session.getAllToolNames(),
-			setActiveTools: toolNames => this.ctx.session.setActiveToolsByName(toolNames),
-			setModel: async model => {
-				const key = await this.ctx.session.modelRegistry.getApiKey(model);
-				if (!key) return false;
-				await this.ctx.session.setModel(model);
-				return true;
-			},
+			setActiveTools: toolNames =>
+				this.ctx.session.runExtensionRuntimeAction(() => this.ctx.session.setActiveToolsByName(toolNames)),
+			setModel: model =>
+				this.ctx.session.runExtensionRuntimeAction(async () => {
+					const key = await this.ctx.session.modelRegistry.getApiKey(model);
+					if (!key) return false;
+					await this.ctx.session.setModel(model);
+					return true;
+				}),
 			getThinkingLevel: () => this.ctx.session.thinkingLevel,
-			setThinkingLevel: (level, persist) => this.ctx.session.setThinkingLevel(level, persist),
+			setThinkingLevel: (level, persist) => {
+				this.ctx.session.runExtensionRuntimeAction(() => this.ctx.session.setThinkingLevel(level, persist));
+			},
 			getThinkingVisibility: () => this.ctx.session.getThinkingVisibility(),
-			setThinkingVisibility: (visibility, persist) => this.ctx.session.setThinkingVisibility(visibility, persist),
-			cycleThinkingLevel: () => this.ctx.session.cycleThinkingLevel(),
-			cycleThinkingLevelForControl: () => this.ctx.session.cycleThinkingLevelForControl(),
-			setThinkingLevelForControl: (level, persist) => this.ctx.session.setThinkingLevelForControl(level, persist),
+			setThinkingVisibility: (visibility, persist) => {
+				this.ctx.session.runExtensionRuntimeAction(() =>
+					this.ctx.session.setThinkingVisibility(visibility, persist),
+				);
+			},
+			cycleThinkingLevel: () =>
+				this.ctx.session.runExtensionRuntimeAction(() => this.ctx.session.cycleThinkingLevel()),
+			cycleThinkingLevelForControl: () =>
+				this.ctx.session.runExtensionRuntimeAction(() => this.ctx.session.cycleThinkingLevelForControl()),
+			setThinkingLevelForControl: (level, persist) =>
+				this.ctx.session.runExtensionRuntimeAction(() =>
+					this.ctx.session.setThinkingLevelForControl(level, persist),
+				),
 			setThinkingVisibilityForControl: (visibility, persist) =>
-				this.ctx.session.setThinkingVisibilityForControl(visibility, persist),
+				this.ctx.session.runExtensionRuntimeAction(() =>
+					this.ctx.session.setThinkingVisibilityForControl(visibility, persist),
+				),
 			setModelTemporaryForControl: (model, expectedSessionId) =>
-				this.ctx.session.setModelTemporaryForControl(model, expectedSessionId),
+				this.ctx.session.runExtensionRuntimeAction(() =>
+					this.ctx.session.setModelTemporaryForControl(model, expectedSessionId),
+				),
 			fetchUsageReportsForControl: () => this.ctx.session.fetchUsageReportsForControl(),
 			getThinkingScopeForControl: () => this.ctx.session.getThinkingScopeForControl(),
 			getCommands: () => getSessionSlashCommands(this.ctx.session),
 			getSessionName: () => this.ctx.sessionManager.getSessionName(),
-			setSessionName: name => this.#updateSessionName(name),
+			setSessionName: name => this.ctx.session.runExtensionRuntimeAction(() => this.#updateSessionName(name)),
 		};
 		const contextActions: ExtensionContextActions = {
 			getModel: () => this.ctx.session.model,
 			isIdle: () => !this.ctx.session.isStreaming,
-			abort: () => this.ctx.session.abort(),
+			abort: () => this.ctx.session.runExtensionRuntimeAction(() => this.ctx.session.abort()),
 			hasPendingMessages: () => this.ctx.session.queuedMessageCount > 0,
 			shutdown: () => {
 				// Defer the actual teardown to the main loop, which calls
 				// `checkShutdownRequested()` at idle boundaries so any queued
 				// steering / follow-up messages drain first (see issue #1020).
-				this.ctx.shutdownRequested = true;
+				this.ctx.session.runExtensionRuntimeAction(() => {
+					this.ctx.shutdownRequested = true;
+				});
 			},
 			getContextUsage: () => this.ctx.session.getContextUsage(),
-			compact: instructionsOrOptions => this.#compactSession(instructionsOrOptions),
+			compact: instructionsOrOptions =>
+				this.ctx.session.runExtensionRuntimeAction(() => this.#compactSession(instructionsOrOptions)),
 			getSystemPrompt: () => this.ctx.session.systemPrompt,
 		};
 		const commandActions: ExtensionCommandContextActions = {
 			getContextUsage: () => this.ctx.session.getContextUsage(),
 			waitForIdle: () => this.ctx.session.agent.waitForIdle(),
-			reload: async () => {
-				if (this.ctx.isBackgrounded) {
-					return;
-				}
-				const previousSessionId = this.ctx.sessionManager.getSessionId();
-				await this.ctx.session.reload();
-				const sessionIdentityChanged = previousSessionId !== this.ctx.sessionManager.getSessionId();
-				if (sessionIdentityChanged) this.ctx.resetIrcSidebarSession();
-				this.ctx.rebuildInitialMessages(sessionIdentityChanged ? "replace-identity" : "reconcile-same-transcript");
-				await this.ctx.reloadTodos();
-				this.ctx.showStatus("Reloaded session");
-			},
-			newSession: async options => {
-				if (this.ctx.isBackgrounded) {
-					return { cancelled: true };
-				}
-				// Stop any loading animation
-				if (this.ctx.loadingAnimation) {
-					this.ctx.loadingAnimation.stop();
-					this.ctx.loadingAnimation = undefined;
-				}
-				this.ctx.statusContainer.clear();
+			reload: () =>
+				this.ctx.session.runExtensionRuntimeAction(async () => {
+					if (this.ctx.isBackgrounded) {
+						return;
+					}
+					const previousSessionId = this.ctx.sessionManager.getSessionId();
+					await this.ctx.session.reload();
+					const sessionIdentityChanged = previousSessionId !== this.ctx.sessionManager.getSessionId();
+					if (sessionIdentityChanged) this.ctx.resetIrcSidebarSession();
+					this.ctx.rebuildInitialMessages(
+						sessionIdentityChanged ? "replace-identity" : "reconcile-same-transcript",
+					);
+					await this.ctx.reloadTodos();
+					this.ctx.showStatus("Reloaded session");
+				}),
+			newSession: options =>
+				this.ctx.session.runExtensionRuntimeAction(async () => {
+					if (this.ctx.isBackgrounded) {
+						return { cancelled: true };
+					}
+					// Stop any loading animation
+					if (this.ctx.loadingAnimation) {
+						this.ctx.loadingAnimation.stop();
+						this.ctx.loadingAnimation = undefined;
+					}
+					this.ctx.statusContainer.clear();
 
-				// Create new session
-				this.clearExtensionTerminalInputListeners();
-				this.clearHookWidgets();
-				const success = await this.ctx.session.newSession({ parentSession: options?.parentSession });
-				if (!success) {
-					return { cancelled: true };
-				}
-				this.ctx.resetIrcSidebarSession();
+					// Create new session
+					this.clearExtensionTerminalInputListeners();
+					this.clearHookWidgets();
+					const success = await this.ctx.session.newSession({ parentSession: options?.parentSession });
+					if (!success) {
+						return { cancelled: true };
+					}
+					this.ctx.resetIrcSidebarSession();
 
-				// Call setup callback if provided
-				if (options?.setup) {
-					await options.setup(this.ctx.sessionManager);
-				}
+					// Call setup callback if provided
+					if (options?.setup) {
+						await options.setup(this.ctx.sessionManager);
+					}
 
-				// Clear UI state
-				prepareTranscriptRebuild(this.ctx.ui, "replace-identity");
-				this.ctx.chatContainer.clear();
-				this.ctx.pendingMessagesContainer.clear();
-				this.ctx.compactionQueuedMessages = [];
-				this.ctx.streamingComponent = undefined;
-				this.ctx.streamingMessage = undefined;
-				this.ctx.pendingTools.clear();
+					// Clear UI state
+					prepareTranscriptRebuild(this.ctx.ui, "replace-identity");
+					this.ctx.chatContainer.clear();
+					this.ctx.pendingMessagesContainer.clear();
+					this.ctx.compactionQueuedMessages = [];
+					this.ctx.streamingComponent = undefined;
+					this.ctx.streamingMessage = undefined;
+					this.ctx.pendingTools.clear();
 
-				this.ctx.chatContainer.addChild(
-					new Text(`${theme.fg("accent", `${theme.status.success} New session started`)}`, 1, 0),
-				);
-				await this.ctx.reloadTodos();
-				this.ctx.ui.requestRender();
+					this.ctx.chatContainer.addChild(
+						new Text(`${theme.fg("accent", `${theme.status.success} New session started`)}`, 1, 0),
+					);
+					await this.ctx.reloadTodos();
+					this.ctx.ui.requestRender();
 
-				return { cancelled: false };
-			},
-			branch: async entryId => {
-				if (this.ctx.isBackgrounded) {
-					return { cancelled: true };
-				}
-				const result = await this.ctx.session.branch(entryId);
-				if (result.cancelled) {
-					return { cancelled: true };
-				}
-				this.ctx.resetIrcSidebarSession();
+					return { cancelled: false };
+				}),
+			branch: entryId =>
+				this.ctx.session.runExtensionRuntimeAction(async () => {
+					if (this.ctx.isBackgrounded) {
+						return { cancelled: true };
+					}
+					const result = await this.ctx.session.branch(entryId);
+					if (result.cancelled) {
+						return { cancelled: true };
+					}
+					this.ctx.resetIrcSidebarSession();
 
-				// Update UI
-				this.ctx.rebuildInitialMessages("replace-identity");
-				await this.ctx.reloadTodos();
-				this.ctx.editor.setText(result.selectedText);
-				this.ctx.showStatus("Branched to new session");
+					// Update UI
+					this.ctx.rebuildInitialMessages("replace-identity");
+					await this.ctx.reloadTodos();
+					this.ctx.editor.setText(result.selectedText);
+					this.ctx.showStatus("Branched to new session");
 
-				return { cancelled: false };
-			},
-			navigateTree: async (targetId, options) => {
-				if (this.ctx.isBackgrounded) {
-					return { cancelled: true };
-				}
-				const result = await this.ctx.session.navigateTree(targetId, { summarize: options?.summarize });
-				if (result.cancelled) {
-					return { cancelled: true };
-				}
+					return { cancelled: false };
+				}),
+			navigateTree: (targetId, options) =>
+				this.ctx.session.runExtensionRuntimeAction(async () => {
+					if (this.ctx.isBackgrounded) {
+						return { cancelled: true };
+					}
+					const result = await this.ctx.session.navigateTree(targetId, { summarize: options?.summarize });
+					if (result.cancelled) {
+						return { cancelled: true };
+					}
 
-				// Update UI
-				this.ctx.rebuildInitialMessages("reconcile-same-transcript");
-				await this.ctx.reloadTodos();
-				if (result.editorText && !this.ctx.editor.getText().trim()) {
-					this.ctx.editor.setText(result.editorText);
-				}
-				this.ctx.showStatus("Navigated to selected point");
+					// Update UI
+					this.ctx.rebuildInitialMessages("reconcile-same-transcript");
+					await this.ctx.reloadTodos();
+					if (result.editorText && !this.ctx.editor.getText().trim()) {
+						this.ctx.editor.setText(result.editorText);
+					}
+					this.ctx.showStatus("Navigated to selected point");
 
-				return { cancelled: false };
-			},
-			compact: async instructionsOrOptions => this.#handleInteractiveCompact(instructionsOrOptions),
-			switchSession: async sessionPath => {
-				if (this.ctx.isBackgrounded) {
-					return { cancelled: true };
-				}
-				const previousSessionId = this.ctx.sessionManager.getSessionId();
+					return { cancelled: false };
+				}),
+			compact: instructionsOrOptions =>
+				this.ctx.session.runExtensionRuntimeAction(() => this.#handleInteractiveCompact(instructionsOrOptions)),
+			switchSession: sessionPath =>
+				this.ctx.session.runExtensionRuntimeAction(async () => {
+					if (this.ctx.isBackgrounded) {
+						return { cancelled: true };
+					}
+					const previousSessionId = this.ctx.sessionManager.getSessionId();
 
-				this.clearHookWidgets();
-				const result = await this.ctx.session.switchSession(sessionPath);
-				if (!result) {
-					return { cancelled: true };
-				}
-				const switchingToDifferentSession = previousSessionId !== this.ctx.sessionManager.getSessionId();
-				if (switchingToDifferentSession) this.ctx.resetIrcSidebarSession();
-				this.ctx.rebuildInitialMessages(
-					switchingToDifferentSession ? "replace-identity" : "reconcile-same-transcript",
-				);
-				await this.ctx.reloadTodos();
-				return { cancelled: false };
-			},
+					this.clearHookWidgets();
+					const result = await this.ctx.session.switchSession(sessionPath);
+					if (!result) {
+						return { cancelled: true };
+					}
+					const switchingToDifferentSession = previousSessionId !== this.ctx.sessionManager.getSessionId();
+					if (switchingToDifferentSession) this.ctx.resetIrcSidebarSession();
+					this.ctx.rebuildInitialMessages(
+						switchingToDifferentSession ? "replace-identity" : "reconcile-same-transcript",
+					);
+					await this.ctx.reloadTodos();
+					return { cancelled: false };
+				}),
 		};
 
 		extensionRunner.initialize(actions, contextActions, commandActions, uiContext);
@@ -998,12 +1066,14 @@ export class ExtensionUiController {
 	#sendExtensionUserMessage: SendUserMessageHandler = (content, options) => {
 		// Compute queued BEFORE send: prompt() may flip session.isStreaming synchronously.
 		const queued = Boolean(options?.deliverAs) || this.ctx.session.isStreaming;
-		// Call send first so the busy/queued path finds the session queue populated
-		// (queueSteer/queueFollowUp push synchronously) before refreshing pending display.
-		const send = this.ctx.session.sendUserMessage(content, options);
-		applyInjectedUserSubmission(this.ctx, { content, queued });
-		send.catch((err: unknown) => {
-			this.ctx.showError(`Extension sendUserMessage failed: ${err instanceof Error ? err.message : String(err)}`);
+		this.ctx.session.runExtensionRuntimeAction(() => {
+			// Call send first so the busy/queued path finds the session queue populated
+			// (queueSteer/queueFollowUp push synchronously) before refreshing pending display.
+			const send = this.ctx.session.sendUserMessage(content, options);
+			applyInjectedUserSubmission(this.ctx, { content, queued });
+			return send.catch((err: unknown) => {
+				this.ctx.showError(`Extension sendUserMessage failed: ${err instanceof Error ? err.message : String(err)}`);
+			});
 		});
 	};
 

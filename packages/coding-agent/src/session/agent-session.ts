@@ -987,6 +987,12 @@ export type BeforeAgentStartInternalMessage = Pick<
 
 type ProviderReplaySourceCacheEntry = { source: string; hash: bigint };
 
+type ExtensionLifecycleAuthority = {
+	acceptingActions: boolean;
+	activeActions: Set<Promise<unknown>>;
+	expired: boolean;
+};
+
 /**
  * Internal (first-party, non-user-hook) contributor invoked at the active
  * before-agent-start point alongside the extension runner. Returns an optional
@@ -1310,11 +1316,10 @@ export class AgentSession {
 	#sessionTransitionTail: Promise<void> = Promise.resolve();
 	#sessionTransitionContext = new AsyncLocalStorage<{ active: boolean }>();
 	/**
-	 * Per-emission authority for transition lifecycle handlers. A handler that
-	 * outlives its emit (including through the extension runner timeout) retains
-	 * this object, which is invalidated before the transition can continue.
+	 * Per-emission authority for lifecycle handlers. Handlers retain this object
+	 * through their asynchronous continuations, including runner timeouts.
 	 */
-	#sessionTransitionLifecycleAuthority = new AsyncLocalStorage<{ valid: boolean }>();
+	#sessionTransitionLifecycleAuthority = new AsyncLocalStorage<ExtensionLifecycleAuthority>();
 
 	#promptTemplates: PromptTemplate[];
 	#slashCommands: FileSlashCommand[];
@@ -6864,7 +6869,7 @@ export class AgentSession {
 
 		// Emit session_before_switch event with reason "new" (can be cancelled)
 		if (this.#extensionRunner?.hasHandlers("session_before_switch")) {
-			const result = (await this.#emitSessionTransitionLifecycleEvent(() =>
+			const result = (await this.emitExtensionLifecycleEvent(() =>
 				this.#extensionRunner!.emit({
 					type: "session_before_switch",
 					reason: "new",
@@ -6935,7 +6940,7 @@ export class AgentSession {
 
 		// Emit session_switch event with reason "new" to hooks
 		if (this.#extensionRunner) {
-			await this.#emitSessionTransitionLifecycleEvent(() =>
+			await this.emitExtensionLifecycleEvent(() =>
 				this.#extensionRunner!.emit({
 					type: "session_switch",
 					reason: "new",
@@ -7013,7 +7018,7 @@ export class AgentSession {
 
 		// Emit session_before_switch event with reason "fork" (can be cancelled)
 		if (this.#extensionRunner?.hasHandlers("session_before_switch")) {
-			const result = (await this.#emitSessionTransitionLifecycleEvent(() =>
+			const result = (await this.emitExtensionLifecycleEvent(() =>
 				this.#extensionRunner!.emit({
 					type: "session_before_switch",
 					reason: "fork",
@@ -7062,7 +7067,7 @@ export class AgentSession {
 
 		// Emit session_switch event with reason "fork" to hooks
 		if (this.#extensionRunner) {
-			await this.#emitSessionTransitionLifecycleEvent(() =>
+			await this.emitExtensionLifecycleEvent(() =>
 				this.#extensionRunner!.emit({
 					type: "session_switch",
 					reason: "fork",
@@ -11346,7 +11351,7 @@ export class AgentSession {
 		try {
 			const extensionRunner = this.#extensionRunner;
 			if (extensionRunner) {
-				await this.#emitSessionTransitionLifecycleEvent(() =>
+				await this.emitExtensionLifecycleEvent(() =>
 					extensionRunner.emit({
 						type: "session_switch_rollback",
 						reason: "resume",
@@ -11370,13 +11375,22 @@ export class AgentSession {
 		}
 	}
 
-	async #emitSessionTransitionLifecycleEvent<T>(emit: () => Promise<T>): Promise<T> {
-		const authority = { valid: true };
+	async emitExtensionLifecycleEvent<T>(emit: () => Promise<T>): Promise<T> {
+		const authority: ExtensionLifecycleAuthority = {
+			acceptingActions: true,
+			activeActions: new Set(),
+			expired: false,
+		};
 		return this.#sessionTransitionLifecycleAuthority.run(authority, async () => {
 			try {
 				return await emit();
 			} finally {
-				authority.valid = false;
+				authority.acceptingActions = false;
+				try {
+					await Promise.allSettled([...authority.activeActions]);
+				} finally {
+					authority.expired = true;
+				}
 			}
 		});
 	}
@@ -11425,7 +11439,7 @@ export class AgentSession {
 			: true;
 		// Emit session_before_switch event (can be cancelled)
 		if (this.#extensionRunner?.hasHandlers("session_before_switch")) {
-			const result = (await this.#emitSessionTransitionLifecycleEvent(() =>
+			const result = (await this.emitExtensionLifecycleEvent(() =>
 				this.#extensionRunner!.emit({
 					type: "session_before_switch",
 					reason: "resume",
@@ -11503,7 +11517,7 @@ export class AgentSession {
 
 			// Emit session_switch event to hooks
 			if (this.#extensionRunner) {
-				await this.#emitSessionTransitionLifecycleEvent(() =>
+				await this.emitExtensionLifecycleEvent(() =>
 					this.#extensionRunner!.emit({
 						type: "session_switch",
 						reason: "resume",
@@ -11653,10 +11667,12 @@ export class AgentSession {
 
 		// Emit session_before_branch event (can be cancelled)
 		if (this.#extensionRunner?.hasHandlers("session_before_branch")) {
-			const result = (await this.#extensionRunner.emit({
-				type: "session_before_branch",
-				entryId,
-			})) as SessionBeforeBranchResult | undefined;
+			const result = (await this.emitExtensionLifecycleEvent(() =>
+				this.#extensionRunner!.emit({
+					type: "session_before_branch",
+					entryId,
+				}),
+			)) as SessionBeforeBranchResult | undefined;
 
 			if (result?.cancel) {
 				return { selectedText, cancelled: true };
@@ -11689,10 +11705,12 @@ export class AgentSession {
 
 		// Emit session_branch event to hooks (after branch completes)
 		if (this.#extensionRunner) {
-			await this.#extensionRunner.emit({
-				type: "session_branch",
-				previousSessionFile,
-			});
+			await this.emitExtensionLifecycleEvent(() =>
+				this.#extensionRunner!.emit({
+					type: "session_branch",
+					previousSessionFile,
+				}),
+			);
 		}
 
 		if (!skipConversationRestore) {
@@ -12474,16 +12492,26 @@ export class AgentSession {
 	}
 
 	/**
-	 * Reject a runtime action resumed after its transition lifecycle emission ended.
-	 * Runtime adapters call this immediately before invoking a mutating session action.
+	 * Run an extension-initiated mutation under the current lifecycle authority.
+	 * Actions started before an event returns are drained before its transition
+	 * can continue; continuations started afterwards are rejected.
 	 */
-	assertExtensionRuntimeActionAllowed(): void {
+	runExtensionRuntimeAction<T>(operation: () => T): T {
 		const authority = this.#sessionTransitionLifecycleAuthority.getStore();
-		if (authority && !authority.valid) {
-			throw new Error(
-				"Extension runtime action is no longer authorized after its session-transition lifecycle event returned",
+		if (!authority) return operation();
+		if (!authority.acceptingActions || authority.expired) {
+			throw new Error("Extension runtime action is no longer authorized after its lifecycle event returned");
+		}
+
+		const result = operation();
+		if (result instanceof Promise) {
+			authority.activeActions.add(result);
+			void result.then(
+				() => authority.activeActions.delete(result),
+				() => authority.activeActions.delete(result),
 			);
 		}
+		return result;
 	}
 
 	/**
