@@ -13,6 +13,7 @@
  * Modes use this class and add their own I/O layer on top.
  */
 
+import { AsyncLocalStorage } from "node:async_hooks";
 import * as crypto from "node:crypto";
 import * as fs from "node:fs";
 import * as path from "node:path";
@@ -1301,6 +1302,14 @@ export class AgentSession {
 	#reasoningMutationTail: Promise<void> = Promise.resolve();
 	#activeModelProfile: string | undefined;
 	#defaultModelSelectionTail: Promise<void> = Promise.resolve();
+	/**
+	 * Serializes all public session identity transitions. A transition requested
+	 * from its own lifecycle handler is rejected: awaiting it there would make
+	 * the handler wait for the transition that is waiting for the handler.
+	 */
+	#sessionTransitionTail: Promise<void> = Promise.resolve();
+	#sessionTransitionContext = new AsyncLocalStorage<{ active: boolean }>();
+
 	#promptTemplates: PromptTemplate[];
 	#slashCommands: FileSlashCommand[];
 
@@ -6831,7 +6840,11 @@ export class AgentSession {
 	 * @param options - Optional initial messages and parent session path
 	 * @returns true if completed, false if cancelled by hook
 	 */
-	async newSession(options?: NewSessionOptions): Promise<boolean> {
+	newSession(options?: NewSessionOptions): Promise<boolean> {
+		return this.#queueSessionTransition(() => this.#newSessionNow(options));
+	}
+
+	async #newSessionNow(options?: NewSessionOptions): Promise<boolean> {
 		await this.#waitForReasoningMutations();
 		const previousSessionFile = this.sessionFile;
 		const previousSessionId = this.sessionManager.getSessionId();
@@ -6979,7 +6992,11 @@ export class AgentSession {
 	 * Unlike newSession(), this preserves all messages in the agent state.
 	 * @returns true if completed, false if cancelled by hook or not persisting
 	 */
-	async fork(): Promise<boolean> {
+	fork(): Promise<boolean> {
+		return this.#queueSessionTransition(() => this.#forkNow());
+	}
+
+	async #forkNow(): Promise<boolean> {
 		const previousSessionFile = this.sessionFile;
 		const previousSessionId = this.sessionManager.getSessionId();
 		const switchAttemptId = crypto.randomUUID();
@@ -11334,13 +11351,39 @@ export class AgentSession {
 		}
 	}
 
+	#queueSessionTransition<T>(operation: () => Promise<T>): Promise<T> {
+		if (this.#sessionTransitionContext.getStore()?.active) {
+			return Promise.reject(
+				new Error("Cannot start a session transition from a session transition lifecycle handler"),
+			);
+		}
+
+		const predecessor = this.#sessionTransitionTail;
+		const completion = Promise.withResolvers<void>();
+		this.#sessionTransitionTail = completion.promise;
+		const transitionContext = { active: true };
+		return (async () => {
+			try {
+				await predecessor;
+				return await this.#sessionTransitionContext.run(transitionContext, operation);
+			} finally {
+				transitionContext.active = false;
+				completion.resolve();
+			}
+		})();
+	}
+
 	/**
 	 * Switch to a different session file.
 	 * Aborts current operation, loads messages, restores model/thinking.
 	 * Listeners are preserved and will continue receiving events.
 	 * @returns true if switch completed, false if cancelled by hook
 	 */
-	async switchSession(sessionPath: string): Promise<boolean> {
+	switchSession(sessionPath: string): Promise<boolean> {
+		return this.#queueSessionTransition(() => this.#switchSessionNow(sessionPath));
+	}
+
+	async #switchSessionNow(sessionPath: string): Promise<boolean> {
 		const previousSessionId = this.sessionManager.getSessionId();
 		const switchAttemptId = crypto.randomUUID();
 		this.abortCompaction();

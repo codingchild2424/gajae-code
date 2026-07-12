@@ -108,6 +108,38 @@ describe("AgentSession concurrent prompt guard", () => {
 		throw new Error("Timed out waiting for condition");
 	}
 
+	async function createPersistedTransitionSession(extensionRunner: ExtensionRunner): Promise<SessionManager> {
+		const model = getBundledModel("anthropic", "claude-sonnet-4-5")!;
+		const agent = new Agent({
+			getApiKey: () => "test-key",
+			initialState: { model, systemPrompt: ["Test"], tools: [] },
+		});
+		const sessionManager = SessionManager.create(tempDir, tempDir);
+		const authStorage = await AuthStorage.create(path.join(tempDir, `testauth-transition-${Snowflake.next()}.db`));
+		authStorages.push(authStorage);
+		authStorage.setRuntimeApiKey("anthropic", "test-key");
+		session = new AgentSession({
+			agent,
+			sessionManager,
+			settings: Settings.isolated(),
+			modelRegistry: new ModelRegistry(authStorage, path.join(tempDir, `models-transition-${Snowflake.next()}.yml`)),
+			extensionRunner,
+		});
+		return sessionManager;
+	}
+
+	async function createTransitionTargetSession(content: string): Promise<{ sessionFile: string; sessionId: string }> {
+		const targetSessionManager = SessionManager.create(tempDir, tempDir);
+		await targetSessionManager.ensureOnDisk();
+		targetSessionManager.appendMessage({ role: "user", content, timestamp: Date.now() });
+		await targetSessionManager.flush();
+		const sessionId = targetSessionManager.getSessionId();
+		const sessionFile = targetSessionManager.getSessionFile();
+		await targetSessionManager.close();
+		if (!sessionFile) throw new Error("Expected target session file");
+		return { sessionFile, sessionId };
+	}
+
 	it("should throw when prompt() called while streaming", async () => {
 		await createSession();
 
@@ -430,14 +462,17 @@ describe("AgentSession concurrent prompt guard", () => {
 
 		const firstAttempt = session.switchSession(targetSessionFile);
 		const secondAttempt = session.switchSession(targetSessionFile);
+		await waitFor(() => beforeSwitchEvents.length === 1);
+		beforeSwitchGates[0]!.resolve({ cancel: true });
+		expect(await firstAttempt).toBe(false);
 		await waitFor(() => beforeSwitchEvents.length === 2);
 
 		const switchAttemptIds = beforeSwitchEvents.map(event => event.switchAttemptId);
 		expect(switchAttemptIds.every(id => typeof id === "string")).toBe(true);
 		expect(new Set(switchAttemptIds).size).toBe(2);
 
-		for (const gate of beforeSwitchGates) gate.resolve({ cancel: true });
-		expect(await Promise.all([firstAttempt, secondAttempt])).toEqual([false, false]);
+		beforeSwitchGates[1]!.resolve({ cancel: true });
+		expect(await secondAttempt).toBe(false);
 		expect(session.sessionFile).toBe(previousSessionFile);
 
 		const rollbackEvents = emittedEvents.filter(event => event.type === "session_switch_rollback");
@@ -529,6 +564,168 @@ describe("AgentSession concurrent prompt guard", () => {
 			previousSessionId,
 			switchAttemptId: beforeSwitchEvent.switchAttemptId,
 		});
+	});
+
+	it("serializes a late failed resume before a queued different target commits", async () => {
+		const emittedEvents: Array<Record<string, unknown>> = [];
+		const extensionRunner = {
+			hasHandlers: vi.fn((eventType: string) => eventType === "session_before_switch"),
+			emit: vi.fn(async (event: { type: string }) => {
+				emittedEvents.push(event as Record<string, unknown>);
+			}),
+		} as unknown as ExtensionRunner;
+		const currentSessionManager = await createPersistedTransitionSession(extensionRunner);
+		const previousSessionFile = currentSessionManager.getSessionFile();
+		const previousSessionId = currentSessionManager.getSessionId();
+		if (!previousSessionFile) throw new Error("Expected current session file");
+		const failedTarget = await createTransitionTargetSession("failed target");
+		const committedTarget = await createTransitionTargetSession("committed target");
+		const targetLoadStarted = Promise.withResolvers<void>();
+		const targetLoadGate = Promise.withResolvers<void>();
+		const targetLoadError = new Error("late target load failure");
+		const setSessionFile = currentSessionManager.setSessionFile.bind(currentSessionManager);
+		vi.spyOn(currentSessionManager, "setSessionFile").mockImplementation(async sessionFile => {
+			await setSessionFile(sessionFile);
+			if (sessionFile === failedTarget.sessionFile) {
+				targetLoadStarted.resolve();
+				await targetLoadGate.promise;
+				throw targetLoadError;
+			}
+		});
+
+		const failedResume = session.switchSession(failedTarget.sessionFile);
+		await targetLoadStarted.promise;
+		const committedResume = session.switchSession(committedTarget.sessionFile);
+		targetLoadGate.resolve();
+
+		await expect(failedResume).rejects.toBe(targetLoadError);
+		await expect(committedResume).resolves.toBe(true);
+		expect(session.sessionFile).toBe(committedTarget.sessionFile);
+		expect(session.sessionId).toBe(committedTarget.sessionId);
+		expect(session.messages).toHaveLength(1);
+		expect(session.messages[0]).toMatchObject({ role: "user", content: "committed target" });
+		expect(emittedEvents.map(event => event.type)).toEqual([
+			"session_before_switch",
+			"session_switch_rollback",
+			"session_before_switch",
+			"session_switch",
+		]);
+		expect(emittedEvents[1]).toMatchObject({
+			type: "session_switch_rollback",
+			reason: "resume",
+			targetSessionFile: failedTarget.sessionFile,
+			outcome: "error",
+			previousSessionFile,
+			previousSessionId,
+		});
+		expect(emittedEvents[3]).toMatchObject({
+			type: "session_switch",
+			reason: "resume",
+			previousSessionFile,
+			previousSessionId,
+		});
+	});
+
+	it("serializes successful resumes so each lifecycle event names its actual predecessor", async () => {
+		const emittedEvents: Array<Record<string, unknown>> = [];
+		const firstBeforeSwitch = Promise.withResolvers<void>();
+		const releaseFirstBeforeSwitch = Promise.withResolvers<void>();
+		let firstTargetSessionFile: string | undefined;
+		const extensionRunner = {
+			hasHandlers: vi.fn((eventType: string) => eventType === "session_before_switch"),
+			emit: vi.fn(async (event: { type: string }) => {
+				const eventRecord = event as Record<string, unknown>;
+				emittedEvents.push(eventRecord);
+				if (event.type === "session_before_switch" && eventRecord.targetSessionFile === firstTargetSessionFile) {
+					firstBeforeSwitch.resolve();
+					await releaseFirstBeforeSwitch.promise;
+				}
+			}),
+		} as unknown as ExtensionRunner;
+		const currentSessionManager = await createPersistedTransitionSession(extensionRunner);
+		const previousSessionFile = currentSessionManager.getSessionFile();
+		const previousSessionId = currentSessionManager.getSessionId();
+		if (!previousSessionFile) throw new Error("Expected current session file");
+		const firstTarget = await createTransitionTargetSession("first target");
+		const secondTarget = await createTransitionTargetSession("second target");
+		firstTargetSessionFile = firstTarget.sessionFile;
+
+		const firstResume = session.switchSession(firstTarget.sessionFile);
+		await firstBeforeSwitch.promise;
+		const secondResume = session.switchSession(secondTarget.sessionFile);
+		releaseFirstBeforeSwitch.resolve();
+
+		await expect(firstResume).resolves.toBe(true);
+		await expect(secondResume).resolves.toBe(true);
+		expect(session.sessionFile).toBe(secondTarget.sessionFile);
+		expect(session.sessionId).toBe(secondTarget.sessionId);
+		expect(session.messages).toHaveLength(1);
+		expect(session.messages[0]).toMatchObject({ role: "user", content: "second target" });
+		const switchEvents = emittedEvents.filter(event => event.type === "session_switch");
+		expect(switchEvents).toEqual([
+			expect.objectContaining({
+				type: "session_switch",
+				reason: "resume",
+				previousSessionFile,
+				previousSessionId,
+			}),
+			expect.objectContaining({
+				type: "session_switch",
+				reason: "resume",
+				previousSessionFile: firstTarget.sessionFile,
+				previousSessionId: firstTarget.sessionId,
+			}),
+		]);
+	});
+
+	it("serializes an interleaved resume and new session with authoritative predecessor IDs", async () => {
+		const emittedEvents: Array<Record<string, unknown>> = [];
+		const resumeBeforeSwitch = Promise.withResolvers<void>();
+		const releaseResumeBeforeSwitch = Promise.withResolvers<void>();
+		let resumeTargetSessionFile: string | undefined;
+		const extensionRunner = {
+			hasHandlers: vi.fn((eventType: string) => eventType === "session_before_switch"),
+			emit: vi.fn(async (event: { type: string }) => {
+				const eventRecord = event as Record<string, unknown>;
+				emittedEvents.push(eventRecord);
+				if (event.type === "session_before_switch" && eventRecord.targetSessionFile === resumeTargetSessionFile) {
+					resumeBeforeSwitch.resolve();
+					await releaseResumeBeforeSwitch.promise;
+				}
+			}),
+		} as unknown as ExtensionRunner;
+		const currentSessionManager = await createPersistedTransitionSession(extensionRunner);
+		const previousSessionFile = currentSessionManager.getSessionFile();
+		const previousSessionId = currentSessionManager.getSessionId();
+		if (!previousSessionFile) throw new Error("Expected current session file");
+		const resumeTarget = await createTransitionTargetSession("resume target");
+		resumeTargetSessionFile = resumeTarget.sessionFile;
+
+		const resume = session.switchSession(resumeTarget.sessionFile);
+		await resumeBeforeSwitch.promise;
+		const newSession = session.newSession();
+		releaseResumeBeforeSwitch.resolve();
+
+		await expect(resume).resolves.toBe(true);
+		await expect(newSession).resolves.toBe(true);
+		expect(session.sessionId).not.toBe(previousSessionId);
+		expect(session.sessionId).not.toBe(resumeTarget.sessionId);
+		expect(session.sessionFile).not.toBe(resumeTarget.sessionFile);
+		const switchEvents = emittedEvents.filter(event => event.type === "session_switch");
+		expect(switchEvents).toEqual([
+			expect.objectContaining({
+				type: "session_switch",
+				reason: "resume",
+				previousSessionFile,
+				previousSessionId,
+			}),
+			expect.objectContaining({
+				type: "session_switch",
+				reason: "new",
+				previousSessionFile: resumeTarget.sessionFile,
+				previousSessionId: resumeTarget.sessionId,
+			}),
+		]);
 	});
 
 	// Regression: a subscriber that fires the next prompt synchronously from the
