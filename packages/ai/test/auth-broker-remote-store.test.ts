@@ -143,6 +143,30 @@ describe("RemoteAuthCredentialStore SSE integration", () => {
 		expect(usage.mock.calls[1]?.[0]).toEqual(expect.objectContaining({ providers: ["anthropic"], logDetails: true }));
 	});
 
+	test("canonicalizes duplicate filters before coalescing concurrent usage requests", async () => {
+		const release = Promise.withResolvers<void>();
+		const reports: UsageReport[] = [{ provider: "anthropic", fetchedAt: Date.now(), limits: [] }];
+		const usage = vi.spyOn(storage!, "fetchUsageReports").mockImplementation(async () => {
+			await release.promise;
+			return reports;
+		});
+		remote = new RemoteAuthCredentialStore({
+			client: new AuthBrokerClient({ url: handle!.url, token }),
+			streamSnapshots: false,
+		});
+
+		const duplicate = remote.fetchUsageReports({ providers: ["anthropic", "anthropic"] });
+		const valid = remote.fetchUsageReports({ providers: ["anthropic"] });
+		await waitUntil(() => usage.mock.calls.length === 1);
+		release.resolve();
+
+		await expect(valid).resolves.toEqual(reports);
+		await expect(duplicate).resolves.toEqual(reports);
+		expect(usage).toHaveBeenCalledWith(
+			expect.objectContaining({ providers: ["anthropic"], logDetails: true, signal: expect.any(AbortSignal) }),
+		);
+	});
+
 	test("suppresses remote and server logger details for silent usage failures", async () => {
 		const error =
 			"error-sentinel provider-sentinel account-sentinel person-sentinel@example.test https://base-sentinel.example.test";

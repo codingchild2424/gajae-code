@@ -1304,15 +1304,19 @@ export interface ExtensionActions {
 	setModel: SetModelHandler;
 	getThinkingLevel: GetThinkingLevelHandler;
 	setThinkingLevel: SetThinkingLevelHandler;
-	getThinkingVisibility: GetThinkingVisibilityHandler;
-	setThinkingVisibility: SetThinkingVisibilityHandler;
-	cycleThinkingLevel: CycleThinkingLevelHandler;
-	cycleThinkingLevelForControl: CycleThinkingLevelForControlHandler;
-	setThinkingLevelForControl: SetThinkingLevelForControlHandler;
-	setThinkingVisibilityForControl: SetThinkingVisibilityForControlHandler;
-	setModelTemporaryForControl: SetModelTemporaryForControlHandler;
-	fetchUsageReportsForControl: FetchUsageReportsForControlHandler;
-	getThinkingScopeForControl: GetThinkingScopeForControlHandler;
+	/**
+	 * Optional so embedding hosts compiled before the control API was added remain compatible.
+	 * The extension runtime retains its unavailable stubs when a host omits a control.
+	 */
+	getThinkingVisibility?: GetThinkingVisibilityHandler;
+	setThinkingVisibility?: SetThinkingVisibilityHandler;
+	cycleThinkingLevel?: CycleThinkingLevelHandler;
+	cycleThinkingLevelForControl?: CycleThinkingLevelForControlHandler;
+	setThinkingLevelForControl?: SetThinkingLevelForControlHandler;
+	setThinkingVisibilityForControl?: SetThinkingVisibilityForControlHandler;
+	setModelTemporaryForControl?: SetModelTemporaryForControlHandler;
+	fetchUsageReportsForControl?: FetchUsageReportsForControlHandler;
+	getThinkingScopeForControl?: GetThinkingScopeForControlHandler;
 	getSessionName: () => string | undefined;
 	setSessionName: (name: string) => Promise<void>;
 }
@@ -1346,8 +1350,18 @@ export interface ExtensionCommandContextActions {
 	reload: () => Promise<void>;
 }
 
-/** Full runtime = state + actions. */
-export interface ExtensionRuntime extends ExtensionRuntimeState, ExtensionActions {}
+/** Full runtime = state + actions, including loader-provided unavailable-action stubs. */
+export interface ExtensionRuntime extends ExtensionRuntimeState, ExtensionActions {
+	getThinkingVisibility: GetThinkingVisibilityHandler;
+	setThinkingVisibility: SetThinkingVisibilityHandler;
+	cycleThinkingLevel: CycleThinkingLevelHandler;
+	cycleThinkingLevelForControl: CycleThinkingLevelForControlHandler;
+	setThinkingLevelForControl: SetThinkingLevelForControlHandler;
+	setThinkingVisibilityForControl: SetThinkingVisibilityForControlHandler;
+	setModelTemporaryForControl: SetModelTemporaryForControlHandler;
+	fetchUsageReportsForControl: FetchUsageReportsForControlHandler;
+	getThinkingScopeForControl: GetThinkingScopeForControlHandler;
+}
 
 /** Loaded extension with all registered items. */
 export interface Extension {

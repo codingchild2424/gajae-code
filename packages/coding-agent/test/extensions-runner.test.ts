@@ -6,12 +6,16 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { ModelRegistry } from "@gajae-code/coding-agent/config/model-registry";
-import { discoverAndLoadExtensions } from "@gajae-code/coding-agent/extensibility/extensions/loader";
+import {
+	discoverAndLoadExtensions,
+	ExtensionRuntimeNotInitializedError,
+} from "@gajae-code/coding-agent/extensibility/extensions/loader";
 import {
 	EXTENSION_HANDLER_TIMEOUT_MS,
 	ExtensionRunner,
 	testSetExtensionHandlerTimeoutMs,
 } from "@gajae-code/coding-agent/extensibility/extensions/runner";
+import type { ExtensionActions } from "@gajae-code/coding-agent/extensibility/extensions/types";
 import { AuthStorage } from "@gajae-code/coding-agent/session/auth-storage";
 import { SessionManager } from "@gajae-code/coding-agent/session/session-manager";
 import { getProjectAgentDir, logger, TempDir } from "@gajae-code/utils";
@@ -1112,6 +1116,67 @@ describe("ExtensionRunner", () => {
 			expect(events).toHaveLength(32);
 			// Drop-oldest policy: provider-0 was evicted, provider-1 survived as the head.
 			expect(events[0]?.provider).toBe("provider-1");
+		});
+	});
+	describe("action compatibility", () => {
+		it("preserves unavailable controls for legacy hosts and forwards supplied controls", async () => {
+			const extCode = `
+				export default function(pi) {
+					pi.on("session_start", () => {
+						pi.cycleThinkingLevel();
+					});
+				}
+			`;
+			fs.writeFileSync(path.join(extensionsDir, "legacy-actions.ts"), extCode);
+
+			const result = await loadTestExtensions();
+			const runner = new ExtensionRunner(
+				result.extensions,
+				result.runtime,
+				tempDir.path(),
+				sessionManager,
+				modelRegistry,
+			);
+			const legacyActions: ExtensionActions = {
+				sendMessage: () => {},
+				sendUserMessage: () => {},
+				appendEntry: () => {},
+				setLabel: () => {},
+				getActiveTools: () => [],
+				getAllTools: () => [],
+				setActiveTools: async () => {},
+				getCommands: () => [],
+				setModel: async () => false,
+				getThinkingLevel: () => undefined,
+				setThinkingLevel: () => {},
+				getSessionName: () => undefined,
+				setSessionName: async () => {},
+			};
+			const contextActions = {
+				getModel: () => undefined,
+				isIdle: () => true,
+				abort: () => {},
+				hasPendingMessages: () => false,
+				shutdown: () => {},
+				getContextUsage: () => undefined,
+				compact: async () => {},
+				getSystemPrompt: () => [],
+			};
+			const errors: string[] = [];
+			runner.onError(({ error }) => errors.push(error));
+
+			runner.initialize(legacyActions, contextActions);
+			await runner.emit({ type: "session_start" });
+
+			expect(errors).toEqual([new ExtensionRuntimeNotInitializedError().message]);
+			expect(() => result.runtime.cycleThinkingLevel()).toThrow(ExtensionRuntimeNotInitializedError);
+
+			const cycleThinkingLevel = vi.fn(() => undefined);
+			runner.initialize({ ...legacyActions, cycleThinkingLevel }, contextActions);
+			await runner.emit({ type: "session_start" });
+
+			expect(cycleThinkingLevel).toHaveBeenCalledTimes(1);
+			expect(errors).toHaveLength(1);
 		});
 	});
 });

@@ -739,9 +739,12 @@ fn parse_reason(reason: Option<&str>) -> gjc_notifications::RejectReason {
 }
 #[cfg(test)]
 mod tests {
-	use futures_util::StreamExt;
+	use futures_util::{SinkExt, StreamExt};
+	use gjc_notifications::protocol::{
+		ClientHello, ClientMessage, PROTOCOL_VERSION, Ping, capabilities,
+	};
 	use serde_json::Value;
-	use tokio_tungstenite::connect_async;
+	use tokio_tungstenite::{connect_async, tungstenite::Message};
 
 	use super::NotificationServer;
 
@@ -772,6 +775,36 @@ mod tests {
 				.iter()
 				.any(|capability| capability == "model_choices_v1")
 		);
+
+		socket
+			.send(Message::Text(
+				serde_json::to_string(&ClientMessage::Hello(ClientHello {
+					protocol_version: PROTOCOL_VERSION,
+					capabilities:     vec![capabilities::MODEL_CHOICES_V1.into()],
+				}))
+				.expect("client hello serializes"),
+			))
+			.await
+			.expect("client negotiates model choices");
+		socket
+			.send(Message::Text(
+				serde_json::to_string(&ClientMessage::Ping(Ping { nonce: "negotiate".into() }))
+					.expect("client ping serializes"),
+			))
+			.await
+			.expect("client confirms negotiation");
+		let pong: Value = serde_json::from_str(
+			&socket
+				.next()
+				.await
+				.expect("pong frame")
+				.expect("pong message")
+				.into_text()
+				.expect("pong text"),
+		)
+		.expect("pong json");
+		assert_eq!(pong["type"], "pong");
+		assert_eq!(pong["nonce"], "negotiate");
 
 		server
 			.push_frame(

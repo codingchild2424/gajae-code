@@ -127,11 +127,25 @@ struct Delivered {
 
 #[derive(Debug, Clone)]
 struct Connection {
-	generation:   String,
-	capabilities: Vec<String>,
-	negotiation:  Negotiation,
-	delivered:    Option<Delivered>,
-	tx:           mpsc::UnboundedSender<DirectCommand>,
+	generation:       String,
+	protocol_version: Option<u32>,
+	capabilities:     Vec<String>,
+	negotiation:      Negotiation,
+	delivered:        Option<Delivered>,
+	tx:               mpsc::UnboundedSender<DirectCommand>,
+}
+
+impl Connection {
+	fn supports_model_choices(&self) -> bool {
+		self.negotiation == Negotiation::Negotiated
+			&& self
+				.protocol_version
+				.is_some_and(|version| version >= PROTOCOL_VERSION)
+			&& self
+				.capabilities
+				.iter()
+				.any(|capability| capability == capabilities::MODEL_CHOICES_V1)
+	}
 }
 
 /// Error returned when a caller attempts to broadcast an action through the
@@ -916,11 +930,12 @@ async fn handle_conn(stream: TcpStream, state: Arc<ServerState>, cancel: Cancell
 		.connections
 		.lock()
 		.insert(connection_id.clone(), Connection {
-			generation:   generation.clone(),
-			capabilities: Vec::new(),
-			negotiation:  Negotiation::AwaitingHello,
-			delivered:    None,
-			tx:           direct_tx.clone(),
+			generation:       generation.clone(),
+			protocol_version: None,
+			capabilities:     Vec::new(),
+			negotiation:      Negotiation::AwaitingHello,
+			delivered:        None,
+			tx:               direct_tx.clone(),
 		});
 
 	// Replay readiness before ask presentation; the ask itself is tailored by the
@@ -1022,14 +1037,26 @@ async fn handle_conn(stream: TcpStream, state: Arc<ServerState>, cancel: Cancell
 			},
 			broadcasted = rx.recv() => {
 				match broadcasted {
-					Ok(msg) => {
+					Ok(mut msg) => {
 						let allowed = !matches!(
 							&msg,
 							ServerMessage::ActionNeeded(needed)
 								if needed.kind != ActionKind::Idle || !needed.controls.is_empty()
 						);
-						if allowed && send_msg(&mut write, &msg).await.is_err() {
-							break;
+						if allowed {
+							if let ServerMessage::ControlCommandResult(result) = &mut msg {
+								let supports_model_choices = state
+									.connections
+									.lock()
+									.get(&connection_id)
+									.is_some_and(|connection| connection.supports_model_choices());
+								if !supports_model_choices {
+									result.model_choices = None;
+								}
+							}
+							if send_msg(&mut write, &msg).await.is_err() {
+								break;
+							}
 						}
 					},
 					Err(broadcast::error::RecvError::Lagged(_)) => {},
@@ -1175,6 +1202,12 @@ where
 		ClientMessage::Hello(hello) => {
 			*awaiting = false;
 			if let Some(connection) = state.connections.lock().get_mut(connection_id) {
+				connection.protocol_version = Some(
+					connection
+						.protocol_version
+						.unwrap_or_default()
+						.max(hello.protocol_version),
+				);
 				for capability in hello.capabilities {
 					if !connection.capabilities.contains(&capability) {
 						connection.capabilities.push(capability);
@@ -1291,7 +1324,10 @@ mod tests {
 	use tokio_tungstenite::connect_async;
 
 	use super::*;
-	use crate::protocol::{ActionKind, AskControl, ClientHello, Ping, Reply};
+	use crate::protocol::{
+		ActionKind, AskControl, ClientHello, ControlCommandResult, ControlCommandStatus, ModelChoice,
+		Ping, Reply,
+	};
 
 	fn ask(id: &str) -> ActionNeeded {
 		ActionNeeded {
@@ -1332,9 +1368,17 @@ mod tests {
 		ws: &mut tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<TcpStream>>,
 		capabilities: Vec<String>,
 	) {
+		send_hello_version(ws, PROTOCOL_VERSION, capabilities).await;
+	}
+
+	async fn send_hello_version(
+		ws: &mut tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<TcpStream>>,
+		protocol_version: u32,
+		capabilities: Vec<String>,
+	) {
 		ws.send(Message::Text(
 			serde_json::to_string(&ClientMessage::Hello(ClientHello {
-				protocol_version: PROTOCOL_VERSION,
+				protocol_version,
 				capabilities,
 			}))
 			.unwrap(),
@@ -1356,6 +1400,16 @@ mod tests {
 			if let Message::Text(t) = msg {
 				return serde_json::from_str(t.as_str()).expect("valid server message");
 			}
+		}
+	}
+
+	async fn next_control_command_result<S>(read: &mut S) -> ControlCommandResult
+	where
+		S: StreamExt<Item = Result<Message, tokio_tungstenite::tungstenite::Error>> + Unpin,
+	{
+		match next_server_msg(read).await {
+			ServerMessage::ControlCommandResult(result) => result,
+			other => panic!("expected control_command_result, got {other:?}"),
 		}
 	}
 
@@ -1457,6 +1511,55 @@ mod tests {
 			next_server_msg(&mut v3).await,
 			ServerMessage::ActionNeeded(needed) if needed.id == "a1" && !needed.controls.is_empty()
 		));
+		handle.stop();
+	}
+
+	#[tokio::test]
+	async fn model_choice_results_are_tailored_to_negotiated_clients() {
+		let handle = start(ServerConfig::new("s", "secret")).await.unwrap();
+		let mut capable = connect(&handle, "secret").await;
+		next_server_hello(&mut capable).await;
+		let mut v3 = connect(&handle, "secret").await;
+		next_server_hello(&mut v3).await;
+		let mut empty_capabilities = connect(&handle, "secret").await;
+		next_server_hello(&mut empty_capabilities).await;
+		let mut no_hello = connect(&handle, "secret").await;
+		next_server_hello(&mut no_hello).await;
+		wait_for_clients(&handle, 4).await;
+
+		send_hello(&mut capable, vec![capabilities::MODEL_CHOICES_V1.into()]).await;
+		send_hello_version(&mut v3, 3, vec![capabilities::MODEL_CHOICES_V1.into()]).await;
+		send_hello(&mut empty_capabilities, vec![]).await;
+		wait_for_negotiated_clients(&handle, 3).await;
+
+		handle
+			.push_frame(ServerMessage::ControlCommandResult(ControlCommandResult {
+				session_id:    "s".into(),
+				request_id:    "model-request".into(),
+				update_id:     Some(42),
+				status:        ControlCommandStatus::Ok,
+				message:       "Select a model".into(),
+				model_choices: Some(vec![ModelChoice {
+					selector: "provider/model".into(),
+					label:    "Model".into(),
+				}]),
+			}))
+			.unwrap();
+
+		let capable_result = next_control_command_result(&mut capable).await;
+		assert_eq!(capable_result.request_id, "model-request");
+		assert_eq!(capable_result.update_id, Some(42));
+		assert_eq!(capable_result.model_choices.as_ref().unwrap()[0].selector, "provider/model");
+
+		for result in [
+			next_control_command_result(&mut v3).await,
+			next_control_command_result(&mut empty_capabilities).await,
+			next_control_command_result(&mut no_hello).await,
+		] {
+			assert_eq!(result.request_id, "model-request");
+			assert_eq!(result.update_id, Some(42));
+			assert_eq!(result.model_choices, None);
+		}
 		handle.stop();
 	}
 
@@ -2286,6 +2389,23 @@ mod tests {
 		panic!("clients did not subscribe in time");
 	}
 
+	async fn wait_for_negotiated_clients(handle: &ServerHandle, n: usize) {
+		for _ in 0..200 {
+			if handle
+				.state
+				.connections
+				.lock()
+				.values()
+				.filter(|connection| connection.negotiation == Negotiation::Negotiated)
+				.count() >= n
+			{
+				return;
+			}
+			tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+		}
+		panic!("clients did not negotiate");
+	}
+
 	#[tokio::test]
 	async fn inbound_user_message_forwards_to_host() {
 		let handle = start(ServerConfig::new("s", "secret")).await.unwrap();
@@ -2433,6 +2553,7 @@ mod tests {
 			.lock()
 			.insert("origin".into(), Connection {
 				generation: "generation".into(),
+				protocol_version: Some(PROTOCOL_VERSION),
 				capabilities: vec![capabilities::ASK_SELECTED_ACK_V1.into()],
 				negotiation: Negotiation::Negotiated,
 				delivered: None,

@@ -228,11 +228,51 @@ describe("auth-broker wire surface", () => {
 		}
 	});
 
-	test("GET /v1/usage rejects unknown, duplicate, and malformed filters", async () => {
+	test("AuthBrokerClient short-circuits empty usage filters and canonicalizes duplicates", async () => {
+		const requests: string[] = [];
+		const client = new AuthBrokerClient({
+			url: "http://broker.example.test",
+			token,
+			fetchImpl: (async input => {
+				requests.push(String(input));
+				return new Response(JSON.stringify({ generatedAt: Date.now(), reports: [] }), {
+					headers: { "Content-Type": "application/json" },
+				});
+			}) as typeof fetch,
+		});
+
+		const empty = await client.fetchUsage({ providers: [] });
+		await client.fetchUsage({ providers: ["openai-codex", "anthropic", "anthropic"] });
+
+		expect(empty.reports).toEqual([]);
+		expect(requests).toEqual(["http://broker.example.test/v1/usage?provider=anthropic&provider=openai-codex"]);
+	});
+
+	test("GET /v1/usage canonicalizes duplicate provider filters before storage", async () => {
+		const reports: UsageReport[] = [{ provider: "anthropic", fetchedAt: Date.now(), limits: [] }];
+		const usage = vi.spyOn(storage!, "fetchUsageReports").mockResolvedValue(reports);
+
+		const response = await fetch(
+			`${handle!.url}/v1/usage?provider=openai-codex&provider=anthropic&provider=anthropic`,
+			{ headers: { Authorization: `Bearer ${token}` } },
+		);
+
+		expect(response.status).toBe(200);
+		expect(await response.json()).toEqual(expect.objectContaining({ reports }));
+		expect(usage).toHaveBeenCalledWith(
+			expect.objectContaining({
+				providers: ["anthropic", "openai-codex"],
+				logDetails: true,
+				signal: expect.any(AbortSignal),
+			}),
+		);
+	});
+
+	test("GET /v1/usage rejects unknown and malformed filters", async () => {
 		const headers = { Authorization: `Bearer ${token}` };
 		for (const query of [
 			"provider=unknown-provider",
-			"provider=anthropic&provider=anthropic",
+			"provider=",
 			"provider=%20anthropic",
 			"logMode=verbose",
 			"logMode=silent&logMode=silent",

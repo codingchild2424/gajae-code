@@ -7118,20 +7118,24 @@ export class AgentSession {
 		options?: { persistAsSessionDefault?: boolean; expectedSessionId?: string },
 	): Promise<void> {
 		const previousEditMode = this.#resolveActiveEditMode();
-		const expectedSessionId = options?.expectedSessionId ?? this.sessionId;
+		const expectedSessionId = options?.expectedSessionId ?? this.sessionManager.getSessionId();
 		const apiKey = await this.#modelRegistry.getApiKey(model, expectedSessionId);
-		if (this.sessionId !== expectedSessionId) {
-			throw new Error("Session changed while selecting model");
-		}
+		this.#assertExpectedControlSession(expectedSessionId);
 		if (!apiKey) {
 			throw new Error(`No API key for ${model.provider}/${model.id}`);
 		}
 
 		await this.#waitForReasoningMutations();
-		if (thinkingLevel !== undefined) await this.#persistRequestedThinkingLevelForModel(model, thinkingLevel);
-		if (this.sessionId !== expectedSessionId) throw new Error("Session changed while selecting model");
+		this.#assertExpectedControlSession(expectedSessionId);
+		if (thinkingLevel !== undefined)
+			await this.#persistRequestedThinkingLevelForModel(model, thinkingLevel, expectedSessionId);
+
+		this.#assertExpectedControlSession(expectedSessionId);
+
 		this.#clearActiveRetryFallback();
 		this.#setModelWithProviderSessionReset(model);
+		this.#assertExpectedControlSession(expectedSessionId);
+
 		this.sessionManager.appendModelChange(
 			`${model.provider}/${model.id}`,
 			options?.persistAsSessionDefault ? "default" : "temporary",
@@ -7144,11 +7148,14 @@ export class AgentSession {
 	/**
 	 * Set a model temporarily for a session control surface without exposing credential errors.
 	 */
-	async setModelTemporaryForControl(model: Model, expectedSessionId: string = this.sessionId): Promise<boolean> {
-		if (expectedSessionId !== this.sessionId) return false;
+	async setModelTemporaryForControl(
+		model: Model,
+		expectedSessionId: string = this.sessionManager.getSessionId(),
+	): Promise<boolean> {
+		if (expectedSessionId !== this.sessionManager.getSessionId()) return false;
 		try {
 			await this.setModelTemporary(model, undefined, { expectedSessionId });
-			return expectedSessionId === this.sessionId;
+			return expectedSessionId === this.sessionManager.getSessionId();
 		} catch {
 			logger.warn("session: temporary model control failed");
 			return false;
@@ -7405,6 +7412,12 @@ export class AgentSession {
 		return result;
 	}
 
+	#assertExpectedControlSession(expectedSessionId: string): void {
+		if (this.sessionManager.getSessionId() !== expectedSessionId) {
+			throw new Error("Session changed while applying control");
+		}
+	}
+
 	async #waitForReasoningMutations(): Promise<void> {
 		await this.#reasoningMutationTail;
 	}
@@ -7462,6 +7475,7 @@ export class AgentSession {
 	async #commitSessionReasoningState(
 		requestedThinkingLevel: ReasoningSelector,
 		visibility?: "visible" | "hidden",
+		expectedSessionId: string = this.sessionManager.getSessionId(),
 	): Promise<ThinkingLevel | undefined> {
 		const effectiveThinkingLevel = this.#resolveThinkingLevelForSelector(requestedThinkingLevel);
 		const hideThinkingBlock =
@@ -7470,6 +7484,7 @@ export class AgentSession {
 					? this.agent.hideThinkingSummary
 					: undefined
 				: visibility === "hidden";
+		this.#assertExpectedControlSession(expectedSessionId);
 		const result = await this.sessionManager.appendReasoningStateAtomic({
 			requestedThinkingLevel,
 			effectiveThinkingLevel,
@@ -7489,8 +7504,14 @@ export class AgentSession {
 		return resolveRequestedThinkingLevelForModel(this.model, selector, this.#getInheritedThinkingLevel());
 	}
 
-	#persistRequestedThinkingLevelForModel(model: Model, requestedThinkingLevel: ReasoningSelector): Promise<void> {
+	#persistRequestedThinkingLevelForModel(
+		model: Model,
+		requestedThinkingLevel: ReasoningSelector,
+		expectedSessionId: string = this.sessionManager.getSessionId(),
+	): Promise<void> {
 		return this.#queueReasoningMutation(async () => {
+			this.#assertExpectedControlSession(expectedSessionId);
+
 			const result = await this.sessionManager.appendReasoningStateAtomic({
 				requestedThinkingLevel,
 				effectiveThinkingLevel: resolveRequestedThinkingLevelForModel(
@@ -7505,7 +7526,11 @@ export class AgentSession {
 		});
 	}
 
-	async #commitGlobalReasoningLevel(requestedThinkingLevel: ReasoningSelector): Promise<ThinkingLevel | undefined> {
+	async #commitGlobalReasoningLevel(
+		requestedThinkingLevel: ReasoningSelector,
+		expectedSessionId: string = this.sessionManager.getSessionId(),
+	): Promise<ThinkingLevel | undefined> {
+		this.#assertExpectedControlSession(expectedSessionId);
 		const outcome = await this.settings.mutateRawGlobalAtomic(
 			"defaultThinkingLevel",
 			requestedThinkingLevel === ThinkingLevel.Inherit
@@ -7524,7 +7549,11 @@ export class AgentSession {
 		return this.#thinkingLevel;
 	}
 
-	async #commitGlobalReasoningVisibility(visibility: "visible" | "hidden"): Promise<void> {
+	async #commitGlobalReasoningVisibility(
+		visibility: "visible" | "hidden",
+		expectedSessionId: string = this.sessionManager.getSessionId(),
+	): Promise<void> {
+		this.#assertExpectedControlSession(expectedSessionId);
 		const outcome = await this.settings.mutateRawGlobalAtomic("hideThinkingBlock", {
 			kind: "set",
 			value: visibility === "hidden",
@@ -7553,12 +7582,17 @@ export class AgentSession {
 	}
 
 	/** Set reasoning effort through the serialized, persistence-first control path. */
-	setThinkingLevelForControl(level: ThinkingLevel, persist: boolean): Promise<void> {
+	setThinkingLevelForControl(
+		level: ThinkingLevel,
+		persist: boolean,
+		expectedSessionId: string = this.sessionManager.getSessionId(),
+	): Promise<void> {
 		return this.#queueReasoningMutation(async () => {
+			this.#assertExpectedControlSession(expectedSessionId);
 			if (persist) {
-				await this.#commitGlobalReasoningLevel(level);
+				await this.#commitGlobalReasoningLevel(level, expectedSessionId);
 			} else {
-				await this.#commitSessionReasoningState(level);
+				await this.#commitSessionReasoningState(level, undefined, expectedSessionId);
 			}
 		});
 	}
@@ -7581,16 +7615,20 @@ export class AgentSession {
 	}
 
 	/** Set thinking visibility through the serialized, persistence-first control path. */
-	setThinkingVisibilityForControl(visibility: "visible" | "hidden", persist: boolean): Promise<void> {
+	setThinkingVisibilityForControl(
+		visibility: "visible" | "hidden",
+		persist: boolean,
+		expectedSessionId: string = this.sessionManager.getSessionId(),
+	): Promise<void> {
 		return this.#queueReasoningMutation(async () => {
+			this.#assertExpectedControlSession(expectedSessionId);
 			if (persist) {
-				await this.#commitGlobalReasoningVisibility(visibility);
+				await this.#commitGlobalReasoningVisibility(visibility, expectedSessionId);
 			} else {
-				await this.#commitSessionReasoningState(this.#requestedThinkingLevel, visibility);
+				await this.#commitSessionReasoningState(this.#requestedThinkingLevel, visibility, expectedSessionId);
 			}
 		});
 	}
-
 	/** Cycle reasoning synchronously for legacy callers. */
 	cycleThinkingLevel(): ThinkingLevel | undefined {
 		const next = this.#nextThinkingSelector();
@@ -7602,11 +7640,14 @@ export class AgentSession {
 	}
 
 	/** Cycle reasoning through the serialized, persistence-first control path. */
-	cycleThinkingLevelForControl(): Promise<ThinkingLevel | undefined> {
+	cycleThinkingLevelForControl(
+		expectedSessionId: string = this.sessionManager.getSessionId(),
+	): Promise<ThinkingLevel | undefined> {
 		return this.#queueReasoningMutation(async () => {
 			const next = this.#nextThinkingSelector();
 			if (!next) return undefined;
-			await this.#commitSessionReasoningState(next);
+			this.#assertExpectedControlSession(expectedSessionId);
+			await this.#commitSessionReasoningState(next, undefined, expectedSessionId);
 			return parseThinkingLevel(next);
 		});
 	}

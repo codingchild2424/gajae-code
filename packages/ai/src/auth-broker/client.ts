@@ -75,11 +75,15 @@ export interface FetchSnapshotOptions {
 
 /** Query options for aggregate broker usage. Omit `logMode` for default broker logging. */
 export interface FetchUsageOptions {
-	/** Fetch only these exact provider ids. An empty list requests no providers. */
+	/** Fetch only these provider ids, deduplicated and sorted before the request. An empty list fetches no providers. */
 	providers?: readonly string[];
 	/** Suppress broker/provider detail logs for secret-safe control surfaces. */
 	logMode?: "silent";
 	signal?: AbortSignal;
+}
+
+function canonicalizeUsageProviders(providers: readonly string[] | undefined): readonly string[] | undefined {
+	return providers === undefined ? undefined : [...new Set(providers)].sort();
 }
 
 export type FetchSnapshotResult =
@@ -244,11 +248,17 @@ export class AuthBrokerClient {
 	fetchUsage(options?: FetchUsageOptions): Promise<UsageResponse>;
 	fetchUsage(options: FetchUsageOptions | AbortSignal = {}): Promise<UsageResponse> {
 		const resolved = isAbortSignal(options) ? { signal: options } : options;
-		const query = new URLSearchParams();
-		if (resolved.providers !== undefined) {
-			if (resolved.providers.length === 0) query.append("provider", "");
-			for (const provider of resolved.providers) query.append("provider", provider);
+		const providers = canonicalizeUsageProviders(resolved.providers);
+		if (providers?.length === 0) {
+			if (resolved.signal?.aborted) {
+				return Promise.reject(
+					new AuthBrokerError("Auth broker request aborted", { cause: resolved.signal.reason }),
+				);
+			}
+			return Promise.resolve({ generatedAt: Date.now(), reports: [] });
 		}
+		const query = new URLSearchParams();
+		for (const provider of providers ?? []) query.append("provider", provider);
 		if (resolved.logMode === "silent") query.set("logMode", "silent");
 		const path = `/v1/usage${query.size > 0 ? `?${query.toString()}` : ""}`;
 		return this.#request("GET", path, {

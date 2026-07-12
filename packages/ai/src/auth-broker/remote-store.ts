@@ -73,6 +73,10 @@ function isAbortSignal(value: RemoteUsageFetchOptions | AbortSignal): value is A
 	return "aborted" in value && "addEventListener" in value;
 }
 
+function canonicalizeUsageProviders(providers: readonly Provider[] | undefined): readonly Provider[] | undefined {
+	return providers === undefined ? undefined : [...new Set(providers)].sort();
+}
+
 export interface RemoteAuthCredentialStoreOptions {
 	client: AuthBrokerClient;
 	/**
@@ -583,15 +587,15 @@ export class RemoteAuthCredentialStore implements AuthCredentialStore {
 		});
 	}
 
-	#usageCacheKey(options: RemoteUsageFetchOptions): string {
-		const providers = options.providers;
-		const providerFilter = providers === undefined ? "*" : [...new Set(providers)].sort().join("\n");
-		const mode = options.logDetails === false ? "silent" : "default";
+	#usageCacheKey(providers: readonly Provider[] | undefined, logDetails: boolean | undefined): string {
+		const providerFilter = providers === undefined ? "*" : providers.join("\n");
+		const mode = logDetails === false ? "silent" : "default";
 		return `${mode}:${Bun.hash(providerFilter).toString(16)}`;
 	}
 
 	#loadUsageReports(options: RemoteUsageFetchOptions = {}): Promise<UsageReport[] | null> {
-		const cacheKey = this.#usageCacheKey(options);
+		const providers = canonicalizeUsageProviders(options.providers);
+		const cacheKey = this.#usageCacheKey(providers, options.logDetails);
 		const cached = this.#usageCache.get(cacheKey);
 		if (cached && Date.now() - cached.fetchedAt < USAGE_CACHE_TTL_MS) {
 			return Promise.resolve(cached.reports);
@@ -601,7 +605,7 @@ export class RemoteAuthCredentialStore implements AuthCredentialStore {
 		const epoch = this.#usageCacheEpoch;
 		const inflight = this.#client
 			.fetchUsage({
-				providers: options.providers,
+				providers,
 				logMode: options.logDetails === false ? "silent" : undefined,
 			})
 			.then(body => {

@@ -474,6 +474,9 @@ interface SessionRuntime {
 	server: NotificationServer;
 	/** Current logical session carried by this socket-backed runtime. */
 	sessionId: string;
+	/** Whether this runtime may still accept inbound Telegram commands. */
+	acceptingInbound: boolean;
+
 	idleSeq: number;
 	/** Interactive asks awaiting a remote answer, by action id. */
 	pendingInteractive: Map<string, PendingInteractiveAsk>;
@@ -777,6 +780,14 @@ function getModelChoices(ctx: ExtensionContext): Array<{ selector: string; label
 const CONTROL_COMMAND_FAILURE_MESSAGE = "Control command failed.";
 const STALE_MODEL_BUTTON_MESSAGE = "Button is stale. Run /model again.";
 
+function isExpectedControlSession(ctx: ExtensionContext, expectedSessionId: string | undefined): boolean {
+	return expectedSessionId === undefined || ctx.sessionManager.getSessionId() === expectedSessionId;
+}
+
+function staleControlResult(): NotificationControlCommandResult {
+	return { status: "error", message: STALE_MODEL_BUTTON_MESSAGE };
+}
+
 export async function executeNotificationControlCommand(
 	command: NotificationControlCommandPayload | undefined,
 	ctx: ExtensionContext,
@@ -803,7 +814,9 @@ async function executeNotificationControlCommandUnchecked(
 			const global = command.global === true;
 			if (command.action === "status") return { status: "ok", message: formatReasoningSettings(api) };
 			if (command.action === "cycle") {
+				if (!isExpectedControlSession(ctx, expectedSessionId)) return staleControlResult();
 				const next = await api.cycleThinkingLevelForControl();
+				if (!isExpectedControlSession(ctx, expectedSessionId)) return staleControlResult();
 				return next
 					? { status: "ok", message: formatReasoningSettings(api) }
 					: { status: "unavailable", message: "Reasoning effort unavailable for this session." };
@@ -813,13 +826,18 @@ async function executeNotificationControlCommandUnchecked(
 				const level = requestedLevel === "none" ? "off" : requestedLevel === "reset" ? "inherit" : requestedLevel;
 				const parsed = parseThinkingLevel(level);
 				if (!parsed) return { status: "error", message: "Invalid reasoning effort." };
+				if (!isExpectedControlSession(ctx, expectedSessionId)) return staleControlResult();
 				await api.setThinkingLevelForControl(parsed, global);
+				if (!isExpectedControlSession(ctx, expectedSessionId)) return staleControlResult();
 				return { status: "ok", message: formatReasoningSettings(api) };
 			}
 			if (command.action === "show" || command.action === "hide") {
+				if (!isExpectedControlSession(ctx, expectedSessionId)) return staleControlResult();
 				await api.setThinkingVisibilityForControl(command.action === "show" ? "visible" : "hidden", global);
+				if (!isExpectedControlSession(ctx, expectedSessionId)) return staleControlResult();
 				return { status: "ok", message: formatReasoningSettings(api) };
 			}
+
 			return { status: "error", message: "Invalid reasoning command." };
 		}
 		case "usage":
@@ -840,13 +858,21 @@ async function executeNotificationControlCommandUnchecked(
 				.getAvailable()
 				.find(candidate => `${candidate.provider}/${candidate.id}` === command.selector);
 			if (!model) return { status: "error", message: "Invalid model selection." };
+
+			if (!isExpectedControlSession(ctx, expectedSessionId)) return staleControlResult();
 			if (!(await api.setModelTemporaryForControl(model, expectedSessionId)))
-				return { status: "unavailable", message: "Model unavailable for this session." };
-			return { status: "ok", message: `Model set to ${command.selector}.` };
+				return isExpectedControlSession(ctx, expectedSessionId)
+					? { status: "unavailable", message: "Model unavailable for this session." }
+					: staleControlResult();
+			return isExpectedControlSession(ctx, expectedSessionId)
+				? { status: "ok", message: `Model set to ${command.selector}.` }
+				: staleControlResult();
 		}
 		case "compact": {
 			const before = ctx.getContextUsage()?.tokens;
+			if (!isExpectedControlSession(ctx, expectedSessionId)) return staleControlResult();
 			await ctx.compact(typeof command.instructions === "string" ? command.instructions : undefined);
+			if (!isExpectedControlSession(ctx, expectedSessionId)) return staleControlResult();
 			const after = ctx.getContextUsage()?.tokens;
 			if (before != null && after != null)
 				return {
@@ -1031,10 +1057,14 @@ export function createNotificationsExtension(api: ExtensionAPI, options: { setti
 	const disabledSessions = new Set<string>();
 	const sessionId = (ctx: ExtensionContext): string => ctx.sessionManager.getSessionId();
 	const sleep = (ms: number): Promise<void> => new Promise(resolve => setTimeout(resolve, ms));
+	const isCurrentControlRuntime = (runtime: SessionRuntime, ctx: ExtensionContext): boolean =>
+		runtime.acceptingInbound && runtimes.get(runtime.sessionId) === runtime && sessionId(ctx) === runtime.sessionId;
 
 	async function stopSession(id: string): Promise<boolean> {
 		const rt = runtimes.get(id);
 		if (!rt) return false;
+		rt.acceptingInbound = false;
+
 		runtimes.delete(id);
 		try {
 			rt.cancelPostmortemCleanup();
@@ -1320,7 +1350,7 @@ export function createNotificationsExtension(api: ExtensionAPI, options: { setti
 			if (inbound.kind === "control_command") {
 				if (!runtime || !inbound.requestId) return;
 				const activeRuntime = runtime;
-				if (inbound.sessionId !== activeRuntime.sessionId) {
+				if (!isCurrentControlRuntime(activeRuntime, ctx) || inbound.sessionId !== activeRuntime.sessionId) {
 					activeRuntime.server.pushFrame(
 						JSON.stringify({
 							type: "control_command_result",
@@ -1340,15 +1370,19 @@ export function createNotificationsExtension(api: ExtensionAPI, options: { setti
 					inbound.sessionId,
 				)
 					.then(result => {
+						const currentResult =
+							isCurrentControlRuntime(activeRuntime, ctx) && inbound.sessionId === activeRuntime.sessionId
+								? result
+								: staleControlResult();
 						activeRuntime.server.pushFrame(
 							JSON.stringify({
 								type: "control_command_result",
 								sessionId: activeRuntime.sessionId,
 								requestId: inbound.requestId,
 								updateId: inbound.updateId,
-								status: result.status,
-								message: result.message,
-								modelChoices: result.modelChoices,
+								status: currentResult.status,
+								message: currentResult.message,
+								modelChoices: currentResult.modelChoices,
 							}),
 						);
 					})
@@ -1407,6 +1441,7 @@ export function createNotificationsExtension(api: ExtensionAPI, options: { setti
 			runtime = {
 				server,
 				sessionId: id,
+				acceptingInbound: true,
 				idleSeq: 0,
 				pendingInteractive,
 				disposeAnswerSource,
@@ -1635,7 +1670,7 @@ export function createNotificationsExtension(api: ExtensionAPI, options: { setti
 		if (!prevId || prevId === newId) return;
 
 		if (event.reason === "resume") {
-			stopSession(prevId);
+			await stopSession(prevId);
 			await startSession(ctx);
 			return;
 		}

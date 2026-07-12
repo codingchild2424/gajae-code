@@ -672,6 +672,8 @@ pub struct ControlCommandResult {
 	/// Short deterministic Telegram-visible text.
 	pub message:       String,
 	/// Optional model choices for a successful bare `model` list request.
+	/// Servers send these only after a protocol v4+ client negotiates
+	/// [`capabilities::MODEL_CHOICES_V1`]; absence remains wire-compatible.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub model_choices: Option<Vec<ModelChoice>>,
 }
@@ -1234,7 +1236,15 @@ mod tests {
 		let raw = r#"{"type":"control_command_result","sessionId":"s1","requestId":"r1","status":"ok","message":"done"}"#;
 		let msg: ServerMessage = serde_json::from_str(raw).unwrap();
 		match msg {
-			ServerMessage::ControlCommandResult(result) => assert_eq!(result.model_choices, None),
+			ServerMessage::ControlCommandResult(result) => {
+				assert_eq!(result.model_choices, None);
+				assert!(
+					serde_json::to_value(result)
+						.unwrap()
+						.get("modelChoices")
+						.is_none()
+				);
+			},
 			other => panic!("expected control_command_result, got {other:?}"),
 		}
 	}

@@ -25,7 +25,15 @@ async function waitFor(pred: () => boolean, ms = 4000, label = "condition"): Pro
 }
 
 type Handler = (event: unknown, ctx: unknown) => unknown;
-type Frame = { type: string; title?: string; sessionId?: string; state?: string };
+type Frame = {
+	type: string;
+	title?: string;
+	sessionId?: string;
+	state?: string;
+	requestId?: string;
+	status?: string;
+	message?: string;
+};
 
 const tempDirs: string[] = [];
 const openSockets: WebSocket[] = [];
@@ -45,7 +53,11 @@ async function withNotifications<T>(fn: () => Promise<T>): Promise<T> {
 	}
 }
 
-function createHarness(prefix: string, initialName: string | undefined = "Original") {
+function createHarness(
+	prefix: string,
+	initialName: string | undefined = "Original",
+	apiOverrides: Record<string, unknown> = {},
+) {
 	const handlers = new Map<string, Handler>();
 	const api = {
 		on: (event: string, handler: Handler) => {
@@ -53,6 +65,7 @@ function createHarness(prefix: string, initialName: string | undefined = "Origin
 		},
 		registerCommand: () => {},
 		sendUserMessage: () => {},
+		...apiOverrides,
 	} as never;
 	createNotificationsExtension(api);
 
@@ -111,6 +124,20 @@ async function connectFrames(endpoint: string): Promise<Frame[]> {
 	});
 	await sleep(250);
 	return frames;
+}
+
+async function connectFramesWithSocket(endpoint: string): Promise<{ frames: Frame[]; ws: WebSocket }> {
+	const { url, token } = readEndpoint(endpoint);
+	const frames: Frame[] = [];
+	const ws = new WebSocket(`${url}/?token=${encodeURIComponent(token)}`);
+	openSockets.push(ws);
+	ws.addEventListener("message", ev => frames.push(JSON.parse(String((ev as MessageEvent).data))));
+	await new Promise<void>((resolve, reject) => {
+		ws.addEventListener("open", () => resolve());
+		ws.addEventListener("error", () => reject(new Error("ws error")));
+	});
+	await sleep(250);
+	return { frames, ws };
 }
 
 async function startAndConnect(harness: ReturnType<typeof createHarness>): Promise<Frame[]> {
@@ -373,5 +400,114 @@ test("session_switch reason=resume starts a fresh runtime for the resumed sessio
 			4000,
 			"busy activity for resumed session id",
 		);
+	});
+}, 30000);
+
+test("resume rejects old-runtime controls in flight and during the close grace", async () => {
+	await withNotifications(async () => {
+		const mutationRelease = Promise.withResolvers<void>();
+		const sessionEntries: string[] = [];
+		const visibilityCalls: string[] = [];
+		let activeSessionId: string | undefined;
+		let dispatchSessionId: string | undefined;
+		let controlStarted = false;
+		const harness = createHarness("gjc-notif-resume-stale-control-", "Original", {
+			getThinkingLevel: () => "off",
+			getThinkingVisibility: () => "hidden",
+			getThinkingScopeForControl: () => "session",
+			setThinkingLevelForControl: async () => {
+				dispatchSessionId = activeSessionId;
+				controlStarted = true;
+				await mutationRelease.promise;
+				if (activeSessionId !== dispatchSessionId) throw new Error("session changed before control commit");
+				sessionEntries.push(activeSessionId ?? "missing");
+			},
+			setThinkingVisibilityForControl: async () => {
+				visibilityCalls.push(activeSessionId ?? "missing");
+			},
+		});
+		await harness.handlers.get("session_start")!({ type: "session_start" }, harness.ctx);
+		const idA = harness.sid;
+		activeSessionId = idA;
+		await waitFor(() => fs.existsSync(harness.endpoint(idA)), 4000, "original endpoint file");
+		const { frames, ws } = await connectFramesWithSocket(harness.endpoint(idA));
+		const { token } = readEndpoint(harness.endpoint(idA));
+
+		ws.send(
+			JSON.stringify({
+				type: "control_command",
+				sessionId: idA,
+				token,
+				requestId: "in-flight-reasoning",
+				command: { name: "reasoning", action: "set", level: "high", global: true },
+			}),
+		);
+		await waitFor(() => controlStarted, 4000, "in-flight control dispatch");
+
+		const idB = `resumed-${idA}`;
+		harness.sid = idB;
+		harness.name = "Resumed Session";
+		activeSessionId = idB;
+		ws.send(
+			JSON.stringify({
+				type: "control_command",
+				sessionId: idA,
+				token,
+				requestId: "handoff-window-visibility",
+				command: { name: "reasoning", action: "show" },
+			}),
+		);
+		await waitFor(
+			() =>
+				frames.some(
+					frame => frame.type === "control_command_result" && frame.requestId === "handoff-window-visibility",
+				),
+			4000,
+			"handoff-window stale result",
+		);
+
+		const switchPromise = Promise.resolve(
+			harness.handlers.get("session_switch")!(
+				{ type: "session_switch", reason: "resume", previousSessionFile: harness.previousSessionFile(idA) },
+				harness.ctx,
+			),
+		);
+		// stopSession has already made the old runtime inert, but its close grace
+		// leaves the socket open long enough to receive this late control frame.
+		ws.send(
+			JSON.stringify({
+				type: "control_command",
+				sessionId: idA,
+				token,
+				requestId: "close-grace-visibility",
+				command: { name: "reasoning", action: "show" },
+			}),
+		);
+		mutationRelease.resolve();
+
+		await waitFor(
+			() => frames.some(frame => frame.type === "session_closed" && frame.sessionId === idA),
+			4000,
+			"old session close frame",
+		);
+		await waitFor(
+			() => frames.filter(frame => frame.type === "control_command_result" && frame.status === "error").length >= 3,
+
+			4000,
+			"stale control results",
+		);
+		await switchPromise;
+
+		expect(dispatchSessionId).toBe(idA);
+		expect(sessionEntries).toEqual([]);
+		expect(visibilityCalls).toEqual([]);
+		for (const requestId of ["in-flight-reasoning", "handoff-window-visibility", "close-grace-visibility"]) {
+			expect(
+				frames.find(frame => frame.type === "control_command_result" && frame.requestId === requestId),
+			).toMatchObject({
+				status: "error",
+				message: "Button is stale. Run /model again.",
+			});
+		}
 	});
 }, 30000);

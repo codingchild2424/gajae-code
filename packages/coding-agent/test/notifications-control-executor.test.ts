@@ -12,6 +12,7 @@ function fakeCtx(overrides: Record<string, unknown> = {}) {
 				compactCalls.push(instructions);
 			},
 			sessionManager: {
+				getSessionId: () => "logical-session",
 				getUsageStatistics: () => ({
 					input: 10,
 					output: 20,

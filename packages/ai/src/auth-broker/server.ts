@@ -163,13 +163,13 @@ function parseUsageQuery(
 	if (logModes.length > 1 || (logModes.length === 1 && logModes[0] !== "silent")) return { ok: false };
 	const rawProviders = url.searchParams.getAll("provider");
 	if (rawProviders.some(provider => !provider || provider.trim() !== provider)) return { ok: false };
-	if (new Set(rawProviders).size !== rawProviders.length) return { ok: false };
-	const providers: Provider[] = [];
+	const providerSet = new Set<Provider>();
 	for (const rawProvider of rawProviders) {
 		const provider = rawProvider as Provider;
 		if (!storage.hasUsageProvider(provider)) return { ok: false };
-		providers.push(provider);
+		providerSet.add(provider);
 	}
+	const providers = [...providerSet].sort();
 	return {
 		ok: true,
 		providers: providers.length > 0 ? providers : undefined,
