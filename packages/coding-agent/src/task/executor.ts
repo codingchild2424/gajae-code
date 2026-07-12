@@ -1580,7 +1580,9 @@ export async function runSubprocess(options: ExecutorOptions): Promise<SingleRes
 				extensionRunner.onError(err => {
 					logger.error("Extension error", { path: err.extensionPath, error: err.error });
 				});
-				await awaitAbortable(extensionRunner.emit({ type: "session_start" }));
+				await awaitAbortable(
+					session.emitExtensionLifecycleEvent(() => extensionRunner.emit({ type: "session_start" })),
+				);
 				while (pendingExtensionMessages.length > 0) {
 					await awaitAbortable(Promise.all(pendingExtensionMessages.splice(0)));
 				}

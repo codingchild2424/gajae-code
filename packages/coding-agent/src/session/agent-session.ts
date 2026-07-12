@@ -3744,16 +3744,18 @@ export class AgentSession {
 		if (!this.#extensionRunner) return;
 		if (event.type === "agent_start") {
 			this.#turnIndex = 0;
-			await this.#extensionRunner.emit({ type: "agent_start" });
+			await this.emitExtensionLifecycleEvent(() => this.#extensionRunner!.emit({ type: "agent_start" }));
 		} else if (event.type === "agent_end") {
-			await this.#extensionRunner.emit({ type: "agent_end", messages: event.messages });
+			await this.emitExtensionLifecycleEvent(() =>
+				this.#extensionRunner!.emit({ type: "agent_end", messages: event.messages }),
+			);
 		} else if (event.type === "turn_start") {
 			const hookEvent: TurnStartEvent = {
 				type: "turn_start",
 				turnIndex: this.#turnIndex,
 				timestamp: Date.now(),
 			};
-			await this.#extensionRunner.emit(hookEvent);
+			await this.emitExtensionLifecycleEvent(() => this.#extensionRunner!.emit(hookEvent));
 		} else if (event.type === "turn_end") {
 			const hookEvent: TurnEndEvent = {
 				type: "turn_end",
@@ -3761,27 +3763,27 @@ export class AgentSession {
 				message: event.message,
 				toolResults: event.toolResults,
 			};
-			await this.#extensionRunner.emit(hookEvent);
+			await this.emitExtensionLifecycleEvent(() => this.#extensionRunner!.emit(hookEvent));
 			this.#turnIndex++;
 		} else if (event.type === "message_start") {
 			const extensionEvent: MessageStartEvent = {
 				type: "message_start",
 				message: event.message,
 			};
-			await this.#extensionRunner.emit(extensionEvent);
+			await this.emitExtensionLifecycleEvent(() => this.#extensionRunner!.emit(extensionEvent));
 		} else if (event.type === "message_update") {
 			const extensionEvent: MessageUpdateEvent = {
 				type: "message_update",
 				message: event.message,
 				assistantMessageEvent: event.assistantMessageEvent,
 			};
-			await this.#extensionRunner.emit(extensionEvent);
+			await this.emitExtensionLifecycleEvent(() => this.#extensionRunner!.emit(extensionEvent));
 		} else if (event.type === "message_end") {
 			const extensionEvent: MessageEndEvent = {
 				type: "message_end",
 				message: event.message,
 			};
-			await this.#extensionRunner.emit(extensionEvent);
+			await this.emitExtensionLifecycleEvent(() => this.#extensionRunner!.emit(extensionEvent));
 		} else if (event.type === "tool_execution_start") {
 			const extensionEvent: ToolExecutionStartEvent = {
 				type: "tool_execution_start",
@@ -3790,7 +3792,7 @@ export class AgentSession {
 				args: event.args,
 				intent: event.intent,
 			};
-			await this.#extensionRunner.emit(extensionEvent);
+			await this.emitExtensionLifecycleEvent(() => this.#extensionRunner!.emit(extensionEvent));
 		} else if (event.type === "tool_execution_update") {
 			const extensionEvent: ToolExecutionUpdateEvent = {
 				type: "tool_execution_update",
@@ -3799,7 +3801,7 @@ export class AgentSession {
 				args: event.args,
 				partialResult: event.partialResult,
 			};
-			await this.#extensionRunner.emit(extensionEvent);
+			await this.emitExtensionLifecycleEvent(() => this.#extensionRunner!.emit(extensionEvent));
 		} else if (event.type === "tool_execution_end") {
 			const extensionEvent: ToolExecutionEndEvent = {
 				type: "tool_execution_end",
@@ -3808,56 +3810,70 @@ export class AgentSession {
 				result: event.result,
 				isError: event.isError ?? false,
 			};
-			await this.#extensionRunner.emit(extensionEvent);
+			await this.emitExtensionLifecycleEvent(() => this.#extensionRunner!.emit(extensionEvent));
 		} else if (event.type === "auto_compaction_start") {
-			await this.#extensionRunner.emit({
-				type: "auto_compaction_start",
-				reason: event.reason,
-				action: event.action,
-			});
+			await this.emitExtensionLifecycleEvent(() =>
+				this.#extensionRunner!.emit({
+					type: "auto_compaction_start",
+					reason: event.reason,
+					action: event.action,
+				}),
+			);
 		} else if (event.type === "auto_compaction_end") {
-			await this.#extensionRunner.emit({
-				type: "auto_compaction_end",
-				action: event.action,
-				result: event.result,
-				aborted: event.aborted,
-				willRetry: event.willRetry,
-				errorMessage: event.errorMessage,
-				skipped: event.skipped,
-				continuationSkipReason: event.continuationSkipReason,
-			});
+			await this.emitExtensionLifecycleEvent(() =>
+				this.#extensionRunner!.emit({
+					type: "auto_compaction_end",
+					action: event.action,
+					result: event.result,
+					aborted: event.aborted,
+					willRetry: event.willRetry,
+					errorMessage: event.errorMessage,
+					skipped: event.skipped,
+					continuationSkipReason: event.continuationSkipReason,
+				}),
+			);
 		} else if (event.type === "auto_retry_start") {
-			await this.#extensionRunner.emit({
-				type: "auto_retry_start",
-				attempt: event.attempt,
-				maxAttempts: event.maxAttempts,
-				delayMs: event.delayMs,
-				errorMessage: event.errorMessage,
-				unbounded: event.unbounded,
-			});
+			await this.emitExtensionLifecycleEvent(() =>
+				this.#extensionRunner!.emit({
+					type: "auto_retry_start",
+					attempt: event.attempt,
+					maxAttempts: event.maxAttempts,
+					delayMs: event.delayMs,
+					errorMessage: event.errorMessage,
+					unbounded: event.unbounded,
+				}),
+			);
 		} else if (event.type === "auto_retry_end") {
-			await this.#extensionRunner.emit({
-				type: "auto_retry_end",
-				success: event.success,
-				attempt: event.attempt,
-				finalError: event.finalError,
-			});
+			await this.emitExtensionLifecycleEvent(() =>
+				this.#extensionRunner!.emit({
+					type: "auto_retry_end",
+					success: event.success,
+					attempt: event.attempt,
+					finalError: event.finalError,
+				}),
+			);
 		} else if (event.type === "ttsr_triggered") {
-			await this.#extensionRunner.emit({ type: "ttsr_triggered", rules: event.rules });
+			await this.emitExtensionLifecycleEvent(() =>
+				this.#extensionRunner!.emit({ type: "ttsr_triggered", rules: event.rules }),
+			);
 		} else if (event.type === "todo_reminder") {
-			await this.#extensionRunner.emit({
-				type: "todo_reminder",
-				todos: event.todos,
-				attempt: event.attempt,
-				maxAttempts: event.maxAttempts,
-			});
+			await this.emitExtensionLifecycleEvent(() =>
+				this.#extensionRunner!.emit({
+					type: "todo_reminder",
+					todos: event.todos,
+					attempt: event.attempt,
+					maxAttempts: event.maxAttempts,
+				}),
+			);
 		} else if (event.type === "goal_updated") {
 			try {
-				await this.#extensionRunner.emit({
-					type: "goal_updated",
-					goal: event.goal,
-					state: event.state,
-				});
+				await this.emitExtensionLifecycleEvent(() =>
+					this.#extensionRunner!.emit({
+						type: "goal_updated",
+						goal: event.goal,
+						state: event.state,
+					}),
+				);
 			} catch (error) {
 				logger.warn("Goal updated extension hook failed", { error: String(error) });
 			}
@@ -3950,7 +3966,7 @@ export class AgentSession {
 		this.#evalExecutionDisposing = true;
 		try {
 			if (this.#extensionRunner?.hasHandlers("session_shutdown")) {
-				await this.#extensionRunner.emit({ type: "session_shutdown" });
+				await this.emitExtensionLifecycleEvent(() => this.#extensionRunner!.emit({ type: "session_shutdown" }));
 			}
 		} catch (error) {
 			logger.warn("Failed to emit session_shutdown event", { error: String(error) });
@@ -5918,10 +5934,8 @@ export class AgentSession {
 
 			// Emit before_agent_start extension event
 			if (this.#extensionRunner) {
-				const result = await this.#extensionRunner.emitBeforeAgentStart(
-					expandedText,
-					options?.images,
-					beforeAgentStartSystemPrompt,
+				const result = await this.emitExtensionLifecycleEvent(() =>
+					this.#extensionRunner!.emitBeforeAgentStart(expandedText, options?.images, beforeAgentStartSystemPrompt),
 				);
 				if (result?.messages) {
 					this.#appendBeforeAgentStartCustomMessages(messages, result.messages, promptAttribution, message.role);
@@ -6720,11 +6734,13 @@ export class AgentSession {
 			| undefined;
 
 		if (this.#extensionRunner && savedCompactionEntry) {
-			await this.#extensionRunner.emit({
-				type: "session_compact",
-				compactionEntry: savedCompactionEntry,
-				fromExtension: fromExtension ?? false,
-			});
+			await this.emitExtensionLifecycleEvent(() =>
+				this.#extensionRunner!.emit({
+					type: "session_compact",
+					compactionEntry: savedCompactionEntry,
+					fromExtension: fromExtension ?? false,
+				}),
+			);
 		}
 
 		return savedCompactionEntry;
@@ -8018,13 +8034,15 @@ export class AgentSession {
 			let preserveData: Record<string, unknown> | undefined;
 
 			if (this.#extensionRunner?.hasHandlers("session_before_compact")) {
-				const result = (await this.#extensionRunner.emit({
-					type: "session_before_compact",
-					preparation,
-					branchEntries: pathEntries,
-					customInstructions,
-					signal: compactionAbortController.signal,
-				})) as SessionBeforeCompactResult | undefined;
+				const result = (await this.emitExtensionLifecycleEvent(() =>
+					this.#extensionRunner!.emit({
+						type: "session_before_compact",
+						preparation,
+						branchEntries: pathEntries,
+						customInstructions,
+						signal: compactionAbortController.signal,
+					}),
+				)) as SessionBeforeCompactResult | undefined;
 
 				if (result?.cancel) {
 					throw new CompactionCancelledError();
@@ -9340,11 +9358,13 @@ export class AgentSession {
 
 		if (!hookCompaction && this.#extensionRunner?.hasHandlers("session.compacting")) {
 			const compactMessages = preparation.messagesToSummarize.concat(preparation.turnPrefixMessages);
-			const result = (await this.#extensionRunner.emit({
-				type: "session.compacting",
-				sessionId: this.sessionId,
-				messages: compactMessages,
-			})) as { context?: string[]; prompt?: string; preserveData?: Record<string, unknown> } | undefined;
+			const result = (await this.emitExtensionLifecycleEvent(() =>
+				this.#extensionRunner!.emit({
+					type: "session.compacting",
+					sessionId: this.sessionId,
+					messages: compactMessages,
+				}),
+			)) as { context?: string[]; prompt?: string; preserveData?: Record<string, unknown> } | undefined;
 
 			hookContext = result?.context;
 			hookPrompt = result?.prompt;
@@ -9526,13 +9546,15 @@ export class AgentSession {
 			let preserveData: Record<string, unknown> | undefined;
 
 			if (this.#extensionRunner?.hasHandlers("session_before_compact")) {
-				const hookResult = (await this.#extensionRunner.emit({
-					type: "session_before_compact",
-					preparation,
-					branchEntries: pathEntries,
-					customInstructions: undefined,
-					signal: autoCompactionSignal,
-				})) as SessionBeforeCompactResult | undefined;
+				const hookResult = (await this.emitExtensionLifecycleEvent(() =>
+					this.#extensionRunner!.emit({
+						type: "session_before_compact",
+						preparation,
+						branchEntries: pathEntries,
+						customInstructions: undefined,
+						signal: autoCompactionSignal,
+					}),
+				)) as SessionBeforeCompactResult | undefined;
 
 				if (hookResult?.cancel) {
 					await this.#emitSessionEvent({
@@ -10558,12 +10580,14 @@ export class AgentSession {
 		const cwd = this.sessionManager.getCwd();
 
 		if (this.#extensionRunner?.hasHandlers("user_bash")) {
-			const hookResult = await this.#extensionRunner.emitUserBash({
-				type: "user_bash",
-				command,
-				excludeFromContext,
-				cwd,
-			});
+			const hookResult = await this.emitExtensionLifecycleEvent(() =>
+				this.#extensionRunner!.emitUserBash({
+					type: "user_bash",
+					command,
+					excludeFromContext,
+					cwd,
+				}),
+			);
 			if (hookResult?.result) {
 				this.recordBashResult(command, hookResult.result, options);
 				if (hookResult.result.exitCode === 0 && !hookResult.result.cancelled) {
@@ -10692,12 +10716,14 @@ export class AgentSession {
 		const abortController = new AbortController();
 		const execution = (async (): Promise<PythonResult> => {
 			if (this.#extensionRunner?.hasHandlers("user_python")) {
-				const hookResult = await this.#extensionRunner.emitUserPython({
-					type: "user_python",
-					code,
-					excludeFromContext,
-					cwd,
-				});
+				const hookResult = await this.emitExtensionLifecycleEvent(() =>
+					this.#extensionRunner!.emitUserPython({
+						type: "user_python",
+						code,
+						excludeFromContext,
+						cwd,
+					}),
+				);
 				this.assertEvalExecutionAllowed();
 				if (hookResult?.result) {
 					this.recordPythonResult(code, hookResult.result, options);
@@ -11650,7 +11676,14 @@ export class AgentSession {
 	 *   - selectedText: The text of the selected user message (for editor pre-fill)
 	 *   - cancelled: True if a hook cancelled the branch
 	 */
-	async branch(entryId: string): Promise<{
+	branch(entryId: string): Promise<{
+		selectedText: string;
+		cancelled: boolean;
+	}> {
+		return this.#queueSessionTransition(() => this.#branchNow(entryId));
+	}
+
+	async #branchNow(entryId: string): Promise<{
 		selectedText: string;
 		cancelled: boolean;
 	}> {
@@ -11782,17 +11815,20 @@ export class AgentSession {
 		};
 
 		// Set up abort controller for summarization
-		this.#branchSummaryAbortController = new AbortController();
+		const branchSummaryAbortController = new AbortController();
+		this.#branchSummaryAbortController = branchSummaryAbortController;
 		let hookSummary: { summary: string; details?: unknown } | undefined;
 		let fromExtension = false;
 
 		// Emit session_before_tree event
 		if (this.#extensionRunner?.hasHandlers("session_before_tree")) {
-			const result = (await this.#extensionRunner.emit({
-				type: "session_before_tree",
-				preparation,
-				signal: this.#branchSummaryAbortController.signal,
-			})) as SessionBeforeTreeResult | undefined;
+			const result = (await this.emitExtensionLifecycleEvent(() =>
+				this.#extensionRunner!.emit({
+					type: "session_before_tree",
+					preparation,
+					signal: branchSummaryAbortController.signal,
+				}),
+			)) as SessionBeforeTreeResult | undefined;
 
 			if (result?.cancel) {
 				return { cancelled: true };
@@ -11895,13 +11931,15 @@ export class AgentSession {
 		// the emit and the context rebuild when no handlers are registered (mirrors
 		// the session_before_tree guard above).
 		if (this.#extensionRunner?.hasHandlers("session_tree")) {
-			await this.#extensionRunner.emit({
-				type: "session_tree",
-				newLeafId: this.sessionManager.getLeafId(),
-				oldLeafId,
-				summaryEntry,
-				fromExtension: summaryText ? fromExtension : undefined,
-			});
+			await this.emitExtensionLifecycleEvent(() =>
+				this.#extensionRunner!.emit({
+					type: "session_tree",
+					newLeafId: this.sessionManager.getLeafId(),
+					oldLeafId,
+					summaryEntry,
+					fromExtension: summaryText ? fromExtension : undefined,
+				}),
+			);
 			const rawContext = this.sessionManager.buildSessionContext();
 			return { editorText, cancelled: false, summaryEntry, sessionContext: rawContext };
 		}

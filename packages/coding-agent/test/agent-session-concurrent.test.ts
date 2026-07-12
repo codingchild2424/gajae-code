@@ -653,6 +653,125 @@ describe("AgentSession concurrent prompt guard", () => {
 		expect(session.getQueuedMessages()).toEqual(targetQueuedMessages);
 	});
 
+	it("rejects delayed message_end mutations after a successor session commits", async () => {
+		const model = getBundledModel("anthropic", "claude-sonnet-4-5")!;
+		const staleModel = { ...model, id: "stale-message-end-model" };
+		const messageEndEmitted = Promise.withResolvers<void>();
+		const releaseStaleMutation = Promise.withResolvers<void>();
+		let actions: ExtensionActions | undefined;
+		let staleMutation: Promise<boolean> | undefined;
+		const extensionRunner = {
+			hasHandlers: vi.fn((eventType: string) => eventType === "message_end"),
+			emit: vi.fn(async (event: { type: string }) => {
+				if (event.type !== "message_end") return;
+				if (!actions) throw new Error("Extension actions were not initialized");
+				staleMutation = (async () => {
+					await releaseStaleMutation.promise;
+					return actions!.setModel(staleModel);
+				})();
+				messageEndEmitted.resolve();
+			}),
+			initialize: vi.fn((capturedActions: ExtensionActions) => {
+				actions = capturedActions;
+			}),
+			onError: vi.fn(),
+		} as unknown as ExtensionRunner;
+		await createPersistedTransitionSession(extensionRunner);
+		const target = await createTransitionTargetSession("target session B");
+		await initializeExtensions(session, {
+			reportSendError: () => {},
+			reportRuntimeError: () => {},
+		});
+
+		session.agent.emitExternalEvent({ type: "message_end", message: createAssistantMessage("message from A") });
+		await messageEndEmitted.promise;
+		expect(await session.switchSession(target.sessionFile)).toBe(true);
+		const targetModelId = session.model?.id;
+
+		releaseStaleMutation.resolve();
+		await expect(staleMutation!).rejects.toThrow(
+			"Extension runtime action is no longer authorized after its lifecycle event returned",
+		);
+		expect(session.sessionId).toBe(target.sessionId);
+		expect(session.model?.id).toBe(targetModelId);
+	});
+
+	it("rejects branch() from session_before_switch without mutating the branch", async () => {
+		let branchError: unknown;
+		let branchEntryId = "";
+		const extensionRunner = {
+			hasHandlers: vi.fn((eventType: string) => eventType === "session_before_switch"),
+			emit: vi.fn(async (event: { type: string }) => {
+				if (event.type !== "session_before_switch") return;
+				try {
+					await session.branch(branchEntryId);
+				} catch (error) {
+					branchError = error;
+				}
+			}),
+		} as unknown as ExtensionRunner;
+		const currentSessionManager = await createPersistedTransitionSession(extensionRunner);
+		currentSessionManager.appendMessage({ role: "user", content: "first", timestamp: Date.now() });
+		branchEntryId = currentSessionManager.appendMessage({ role: "user", content: "second", timestamp: Date.now() });
+		const createBranchedSession = vi.spyOn(currentSessionManager, "createBranchedSession");
+
+		expect(await session.newSession()).toBe(true);
+		expect((branchError as Error).message).toBe(
+			"Cannot start a session transition from a session transition lifecycle handler",
+		);
+		expect(createBranchedSession).not.toHaveBeenCalled();
+	});
+
+	it("linearizes concurrent branch and switch transitions", async () => {
+		const branchEntered = Promise.withResolvers<void>();
+		const releaseBranch = Promise.withResolvers<void>();
+		const emittedEvents: Array<{ type: string; sessionId: string; event: Record<string, unknown> }> = [];
+		const extensionRunner = {
+			hasHandlers: vi.fn(
+				(eventType: string) => eventType === "session_before_branch" || eventType === "session_before_switch",
+			),
+			emit: vi.fn(async (event: { type: string }) => {
+				emittedEvents.push({
+					type: event.type,
+					sessionId: session.sessionId,
+					event: event as Record<string, unknown>,
+				});
+				if (event.type === "session_before_branch") {
+					branchEntered.resolve();
+					await releaseBranch.promise;
+				}
+			}),
+		} as unknown as ExtensionRunner;
+		const currentSessionManager = await createPersistedTransitionSession(extensionRunner);
+		const originalSessionId = currentSessionManager.getSessionId();
+		const branchEntryId = currentSessionManager.appendMessage({
+			role: "user",
+			content: "branch from A",
+			timestamp: Date.now(),
+		});
+		const target = await createTransitionTargetSession("target session B");
+
+		const branch = session.branch(branchEntryId);
+		await branchEntered.promise;
+		const switching = session.switchSession(target.sessionFile);
+		releaseBranch.resolve();
+
+		await expect(branch).resolves.toEqual({ selectedText: "branch from A", cancelled: false });
+		expect(await switching).toBe(true);
+		expect(session.sessionId).toBe(target.sessionId);
+		expect(emittedEvents.map(event => event.type)).toEqual([
+			"session_before_branch",
+			"session_branch",
+			"session_before_switch",
+			"session_switch",
+		]);
+		const branchSessionId = emittedEvents[1]!.sessionId;
+		expect(branchSessionId).not.toBe(originalSessionId);
+		expect(branchSessionId).not.toBe(target.sessionId);
+		expect(emittedEvents[2]!.sessionId).toBe(branchSessionId);
+		expect(emittedEvents[3]!.event.previousSessionId).toBe(branchSessionId);
+	});
+
 	it("emits distinct rollback-correlated IDs for concurrent cancelled resume attempts", async () => {
 		const model = getBundledModel("anthropic", "claude-sonnet-4-5")!;
 		const agent = new Agent({

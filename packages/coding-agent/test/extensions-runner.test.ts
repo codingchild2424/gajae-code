@@ -802,6 +802,68 @@ describe("ExtensionRunner", () => {
 		});
 	});
 
+	describe("setLabel API", () => {
+		it("registers a one-argument label and forwards two-argument label changes", async () => {
+			const extCode = `
+				export default function(pi) {
+					pi.setLabel("Registered extension label");
+					pi.on("session_start", () => {
+						pi.setLabel("entry-with-label", "Runtime entry label");
+						pi.setLabel("entry-to-clear", undefined);
+					});
+				}
+			`;
+			fs.writeFileSync(path.join(extensionsDir, "set-label.ts"), extCode);
+
+			const result = await loadTestExtensions();
+			expect(result.errors).toEqual([]);
+			expect(result.extensions).toHaveLength(1);
+			expect(result.extensions[0]?.label).toBe("Registered extension label");
+
+			const runner = new ExtensionRunner(
+				result.extensions,
+				result.runtime,
+				tempDir.path(),
+				sessionManager,
+				modelRegistry,
+			);
+			const setLabel = vi.fn();
+			runner.initialize(
+				{
+					sendMessage: () => {},
+					sendUserMessage: () => {},
+					appendEntry: () => {},
+					setLabel,
+					getActiveTools: () => [],
+					getAllTools: () => [],
+					setActiveTools: async () => {},
+					getCommands: () => [],
+					setModel: async () => false,
+					getThinkingLevel: () => undefined,
+					setThinkingLevel: () => {},
+					getSessionName: () => undefined,
+					setSessionName: async () => {},
+				},
+				{
+					getModel: () => undefined,
+					isIdle: () => true,
+					abort: () => {},
+					hasPendingMessages: () => false,
+					shutdown: () => {},
+					getContextUsage: () => undefined,
+					compact: async () => {},
+					getSystemPrompt: () => [],
+				},
+			);
+
+			await runner.emit({ type: "session_start" });
+
+			expect(setLabel).toHaveBeenNthCalledWith(1, "entry-with-label", "Runtime entry label");
+			expect(setLabel).toHaveBeenNthCalledWith(2, "entry-to-clear", undefined);
+			expect(setLabel).toHaveBeenCalledTimes(2);
+		});
+	});
+
 	describe("hasHandlers", () => {
 		it("returns true when handlers exist for event type", async () => {
 			const extCode = `

@@ -2715,7 +2715,7 @@ export class AcpAgent implements Agent {
 			// the per-`record` binding.
 			createAcpExtensionUiContext(this.#connection, () => record.session.sessionId, this.#clientCapabilities),
 		);
-		await extensionRunner.emit({ type: "session_start" });
+		await record.session.emitExtensionLifecycleEvent(() => extensionRunner.emit({ type: "session_start" }));
 		record.extensionsConfigured = true;
 	}
 

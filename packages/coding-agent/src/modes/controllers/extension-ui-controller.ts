@@ -311,9 +311,11 @@ export class ExtensionUiController {
 		});
 
 		// Emit session_start event
-		await extensionRunner.emit({
-			type: "session_start",
-		});
+		await this.ctx.session.emitExtensionLifecycleEvent(() =>
+			extensionRunner.emit({
+				type: "session_start",
+			}),
+		);
 	}
 
 	setHookWidget(key: string, content: ExtensionWidgetContent, options?: ExtensionWidgetOptions): void {
