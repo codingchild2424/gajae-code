@@ -403,24 +403,21 @@ test("session_switch reason=resume starts a fresh runtime for the resumed sessio
 	});
 }, 30000);
 
-test("resume rejects old-runtime controls in flight and during the close grace", async () => {
+test("resume fences in-flight controls before adoption and rejects handoff/close-grace ingress", async () => {
 	await withNotifications(async () => {
 		const mutationRelease = Promise.withResolvers<void>();
-		const sessionEntries: string[] = [];
+		const mutationSessions: string[] = [];
 		const visibilityCalls: string[] = [];
 		let activeSessionId: string | undefined;
-		let dispatchSessionId: string | undefined;
 		let controlStarted = false;
 		const harness = createHarness("gjc-notif-resume-stale-control-", "Original", {
 			getThinkingLevel: () => "off",
 			getThinkingVisibility: () => "hidden",
 			getThinkingScopeForControl: () => "session",
 			setThinkingLevelForControl: async () => {
-				dispatchSessionId = activeSessionId;
 				controlStarted = true;
 				await mutationRelease.promise;
-				if (activeSessionId !== dispatchSessionId) throw new Error("session changed before control commit");
-				sessionEntries.push(activeSessionId ?? "missing");
+				mutationSessions.push(activeSessionId ?? "missing");
 			},
 			setThinkingVisibilityForControl: async () => {
 				visibilityCalls.push(activeSessionId ?? "missing");
@@ -428,6 +425,7 @@ test("resume rejects old-runtime controls in flight and during the close grace",
 		});
 		await harness.handlers.get("session_start")!({ type: "session_start" }, harness.ctx);
 		const idA = harness.sid;
+		const idB = `resumed-${idA}`;
 		activeSessionId = idA;
 		await waitFor(() => fs.existsSync(harness.endpoint(idA)), 4000, "original endpoint file");
 		const { frames, ws } = await connectFramesWithSocket(harness.endpoint(idA));
@@ -444,10 +442,22 @@ test("resume rejects old-runtime controls in flight and during the close grace",
 		);
 		await waitFor(() => controlStarted, 4000, "in-flight control dispatch");
 
-		const idB = `resumed-${idA}`;
-		harness.sid = idB;
-		harness.name = "Resumed Session";
-		activeSessionId = idB;
+		// The pre-switch event runs while A is still current. It must not resolve
+		// until the held mutator commits against A, before resume can adopt B.
+		let beforeSwitchFinished = false;
+		const beforeSwitchPromise = Promise.resolve(
+			harness.handlers.get("session_before_switch")!(
+				{ type: "session_before_switch", reason: "resume", targetSessionFile: harness.previousSessionFile(idB) },
+				harness.ctx,
+			),
+		).then(() => {
+			beforeSwitchFinished = true;
+		});
+		await sleep(100);
+		expect(beforeSwitchFinished).toBe(false);
+
+		// The fence rejects new A controls even while it waits to deliver the held
+		// control's completion result over the still-live A socket.
 		ws.send(
 			JSON.stringify({
 				type: "control_command",
@@ -466,14 +476,30 @@ test("resume rejects old-runtime controls in flight and during the close grace",
 			"handoff-window stale result",
 		);
 
+		mutationRelease.resolve();
+		await beforeSwitchPromise;
+		expect(mutationSessions).toEqual([idA]);
+		await waitFor(
+			() =>
+				frames.some(frame => frame.type === "control_command_result" && frame.requestId === "in-flight-reasoning"),
+			4000,
+			"in-flight control result",
+		);
+		expect(
+			frames.find(frame => frame.type === "control_command_result" && frame.requestId === "in-flight-reasoning"),
+		).toMatchObject({ status: "ok" });
+
+		harness.sid = idB;
+		harness.name = "Resumed Session";
+		activeSessionId = idB;
 		const switchPromise = Promise.resolve(
 			harness.handlers.get("session_switch")!(
 				{ type: "session_switch", reason: "resume", previousSessionFile: harness.previousSessionFile(idA) },
 				harness.ctx,
 			),
 		);
-		// stopSession has already made the old runtime inert, but its close grace
-		// leaves the socket open long enough to receive this late control frame.
+		// stopSession keeps the old socket alive briefly after session_closed so this
+		// late A control is explicitly rejected rather than silently dropped.
 		ws.send(
 			JSON.stringify({
 				type: "control_command",
@@ -483,7 +509,6 @@ test("resume rejects old-runtime controls in flight and during the close grace",
 				command: { name: "reasoning", action: "show" },
 			}),
 		);
-		mutationRelease.resolve();
 
 		await waitFor(
 			() => frames.some(frame => frame.type === "session_closed" && frame.sessionId === idA),
@@ -491,17 +516,18 @@ test("resume rejects old-runtime controls in flight and during the close grace",
 			"old session close frame",
 		);
 		await waitFor(
-			() => frames.filter(frame => frame.type === "control_command_result" && frame.status === "error").length >= 3,
-
+			() =>
+				frames.some(
+					frame => frame.type === "control_command_result" && frame.requestId === "close-grace-visibility",
+				),
 			4000,
-			"stale control results",
+			"close-grace stale result",
 		);
 		await switchPromise;
 
-		expect(dispatchSessionId).toBe(idA);
-		expect(sessionEntries).toEqual([]);
+		expect(mutationSessions).toEqual([idA]);
 		expect(visibilityCalls).toEqual([]);
-		for (const requestId of ["in-flight-reasoning", "handoff-window-visibility", "close-grace-visibility"]) {
+		for (const requestId of ["handoff-window-visibility", "close-grace-visibility"]) {
 			expect(
 				frames.find(frame => frame.type === "control_command_result" && frame.requestId === requestId),
 			).toMatchObject({

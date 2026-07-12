@@ -1177,6 +1177,16 @@ describe("ExtensionRunner", () => {
 
 			expect(cycleThinkingLevel).toHaveBeenCalledTimes(1);
 			expect(errors).toHaveLength(1);
+
+			runner.initialize(legacyActions, contextActions);
+			expect(() => result.runtime.cycleThinkingLevel()).toThrow(ExtensionRuntimeNotInitializedError);
+			await runner.emit({ type: "session_start" });
+
+			expect(cycleThinkingLevel).toHaveBeenCalledTimes(1);
+			expect(errors).toEqual([
+				new ExtensionRuntimeNotInitializedError().message,
+				new ExtensionRuntimeNotInitializedError().message,
+			]);
 		});
 	});
 });

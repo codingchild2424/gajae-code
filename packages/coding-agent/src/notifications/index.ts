@@ -476,7 +476,8 @@ interface SessionRuntime {
 	sessionId: string;
 	/** Whether this runtime may still accept inbound Telegram commands. */
 	acceptingInbound: boolean;
-
+	/** Dispatched control commands that must settle before a resume can adopt another session. */
+	activeControlTasks: Set<Promise<void>>;
 	idleSeq: number;
 	/** Interactive asks awaiting a remote answer, by action id. */
 	pendingInteractive: Map<string, PendingInteractiveAsk>;
@@ -1059,6 +1060,8 @@ export function createNotificationsExtension(api: ExtensionAPI, options: { setti
 	const sleep = (ms: number): Promise<void> => new Promise(resolve => setTimeout(resolve, ms));
 	const isCurrentControlRuntime = (runtime: SessionRuntime, ctx: ExtensionContext): boolean =>
 		runtime.acceptingInbound && runtimes.get(runtime.sessionId) === runtime && sessionId(ctx) === runtime.sessionId;
+	const isCurrentControlResultRuntime = (runtime: SessionRuntime, ctx: ExtensionContext): boolean =>
+		runtimes.get(runtime.sessionId) === runtime && sessionId(ctx) === runtime.sessionId;
 
 	async function stopSession(id: string): Promise<boolean> {
 		const rt = runtimes.get(id);
@@ -1363,7 +1366,8 @@ export function createNotificationsExtension(api: ExtensionAPI, options: { setti
 					);
 					return;
 				}
-				void executeNotificationControlCommand(
+				let controlTask: Promise<void>;
+				controlTask = executeNotificationControlCommand(
 					parseControlCommandPayload(inbound.commandJson),
 					ctx,
 					api,
@@ -1371,7 +1375,7 @@ export function createNotificationsExtension(api: ExtensionAPI, options: { setti
 				)
 					.then(result => {
 						const currentResult =
-							isCurrentControlRuntime(activeRuntime, ctx) && inbound.sessionId === activeRuntime.sessionId
+							isCurrentControlResultRuntime(activeRuntime, ctx) && inbound.sessionId === activeRuntime.sessionId
 								? result
 								: staleControlResult();
 						activeRuntime.server.pushFrame(
@@ -1401,7 +1405,11 @@ export function createNotificationsExtension(api: ExtensionAPI, options: { setti
 						} catch (pushErr) {
 							logger.warn(`notifications: control_command_result failed: ${String(pushErr)}`);
 						}
+					})
+					.finally(() => {
+						activeRuntime.activeControlTasks.delete(controlTask);
 					});
+				activeRuntime.activeControlTasks.add(controlTask);
 			}
 		});
 
@@ -1442,6 +1450,7 @@ export function createNotificationsExtension(api: ExtensionAPI, options: { setti
 				server,
 				sessionId: id,
 				acceptingInbound: true,
+				activeControlTasks: new Set<Promise<void>>(),
 				idleSeq: 0,
 				pendingInteractive,
 				disposeAnswerSource,
@@ -1651,6 +1660,19 @@ export function createNotificationsExtension(api: ExtensionAPI, options: { setti
 
 	api.on("session_start", async (_event, ctx) => {
 		await startSession(ctx);
+	});
+
+	// Resume replaces the current session after aborting and flushing it. Fence
+	// controls before that asynchronous work so an already-dispatched mutator
+	// settles against the current session rather than the restored one.
+	api.on("session_before_switch", async (event, ctx) => {
+		if (event.reason !== "resume") return;
+		const id = sessionId(ctx);
+		if (sessionIdFromFile(event.targetSessionFile) === id) return;
+		const rt = runtimes.get(id);
+		if (!rt) return;
+		rt.acceptingInbound = false;
+		await Promise.allSettled([...rt.activeControlTasks]);
 	});
 
 	// A session id change within the same process needs reason-aware handling.

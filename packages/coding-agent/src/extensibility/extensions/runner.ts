@@ -114,6 +114,21 @@ type RunnerEmitResult<TEvent extends RunnerEmitEvent> = TEvent extends { type: "
 type Handler = Extension["handlers"] extends Map<string, Array<infer T>> ? T : never;
 type IndexedHandler = { ext: Extension; handler: Handler };
 
+type OptionalControlRuntimeActions = Readonly<
+	Pick<
+		ExtensionRuntime,
+		| "getThinkingVisibility"
+		| "setThinkingVisibility"
+		| "cycleThinkingLevel"
+		| "cycleThinkingLevelForControl"
+		| "setThinkingLevelForControl"
+		| "setThinkingVisibilityForControl"
+		| "setModelTemporaryForControl"
+		| "fetchUsageReportsForControl"
+		| "getThinkingScopeForControl"
+	>
+>;
+
 export type NewSessionHandler = (options?: {
 	parentSession?: string;
 	setup?: (sessionManager: SessionManager) => Promise<void>;
@@ -193,6 +208,8 @@ export class ExtensionRunner {
 	#reloadHandler: () => Promise<void> = async () => {};
 	#shutdownHandler: ShutdownHandler = () => {};
 	#commandDiagnostics: Array<{ type: string; message: string; path: string }> = [];
+	readonly #unavailableOptionalControls: OptionalControlRuntimeActions;
+
 	#initialized = false;
 	/**
 	 * Buffer for `credential_disabled` events received via {@link emitCredentialDisabled}
@@ -212,6 +229,18 @@ export class ExtensionRunner {
 		private readonly sessionMetadata?: ExtensionContext["sessionMetadata"],
 	) {
 		this.#uiContext = noOpUIContext;
+		this.#unavailableOptionalControls = Object.freeze({
+			getThinkingVisibility: runtime.getThinkingVisibility.bind(runtime),
+			setThinkingVisibility: runtime.setThinkingVisibility.bind(runtime),
+			cycleThinkingLevel: runtime.cycleThinkingLevel.bind(runtime),
+			cycleThinkingLevelForControl: runtime.cycleThinkingLevelForControl.bind(runtime),
+			setThinkingLevelForControl: runtime.setThinkingLevelForControl.bind(runtime),
+			setThinkingVisibilityForControl: runtime.setThinkingVisibilityForControl.bind(runtime),
+			setModelTemporaryForControl: runtime.setModelTemporaryForControl.bind(runtime),
+			fetchUsageReportsForControl: runtime.fetchUsageReportsForControl.bind(runtime),
+			getThinkingScopeForControl: runtime.getThinkingScopeForControl.bind(runtime),
+		});
+
 		this.#handlersByEvent = ExtensionRunner.#indexHandlers(extensions);
 	}
 
@@ -249,33 +278,24 @@ export class ExtensionRunner {
 		this.runtime.setModel = actions.setModel;
 		this.runtime.getThinkingLevel = actions.getThinkingLevel;
 		this.runtime.setThinkingLevel = actions.setThinkingLevel;
-		if (actions.getThinkingVisibility !== undefined) {
-			this.runtime.getThinkingVisibility = actions.getThinkingVisibility;
-		}
-		if (actions.setThinkingVisibility !== undefined) {
-			this.runtime.setThinkingVisibility = actions.setThinkingVisibility;
-		}
-		if (actions.cycleThinkingLevel !== undefined) {
-			this.runtime.cycleThinkingLevel = actions.cycleThinkingLevel;
-		}
-		if (actions.cycleThinkingLevelForControl !== undefined) {
-			this.runtime.cycleThinkingLevelForControl = actions.cycleThinkingLevelForControl;
-		}
-		if (actions.setThinkingLevelForControl !== undefined) {
-			this.runtime.setThinkingLevelForControl = actions.setThinkingLevelForControl;
-		}
-		if (actions.setThinkingVisibilityForControl !== undefined) {
-			this.runtime.setThinkingVisibilityForControl = actions.setThinkingVisibilityForControl;
-		}
-		if (actions.setModelTemporaryForControl !== undefined) {
-			this.runtime.setModelTemporaryForControl = actions.setModelTemporaryForControl;
-		}
-		if (actions.fetchUsageReportsForControl !== undefined) {
-			this.runtime.fetchUsageReportsForControl = actions.fetchUsageReportsForControl;
-		}
-		if (actions.getThinkingScopeForControl !== undefined) {
-			this.runtime.getThinkingScopeForControl = actions.getThinkingScopeForControl;
-		}
+		this.runtime.getThinkingVisibility =
+			actions.getThinkingVisibility ?? this.#unavailableOptionalControls.getThinkingVisibility;
+		this.runtime.setThinkingVisibility =
+			actions.setThinkingVisibility ?? this.#unavailableOptionalControls.setThinkingVisibility;
+		this.runtime.cycleThinkingLevel =
+			actions.cycleThinkingLevel ?? this.#unavailableOptionalControls.cycleThinkingLevel;
+		this.runtime.cycleThinkingLevelForControl =
+			actions.cycleThinkingLevelForControl ?? this.#unavailableOptionalControls.cycleThinkingLevelForControl;
+		this.runtime.setThinkingLevelForControl =
+			actions.setThinkingLevelForControl ?? this.#unavailableOptionalControls.setThinkingLevelForControl;
+		this.runtime.setThinkingVisibilityForControl =
+			actions.setThinkingVisibilityForControl ?? this.#unavailableOptionalControls.setThinkingVisibilityForControl;
+		this.runtime.setModelTemporaryForControl =
+			actions.setModelTemporaryForControl ?? this.#unavailableOptionalControls.setModelTemporaryForControl;
+		this.runtime.fetchUsageReportsForControl =
+			actions.fetchUsageReportsForControl ?? this.#unavailableOptionalControls.fetchUsageReportsForControl;
+		this.runtime.getThinkingScopeForControl =
+			actions.getThinkingScopeForControl ?? this.#unavailableOptionalControls.getThinkingScopeForControl;
 		this.runtime.getSessionName = actions.getSessionName;
 		this.runtime.setSessionName = actions.setSessionName;
 
