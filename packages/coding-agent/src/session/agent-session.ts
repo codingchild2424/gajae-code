@@ -1309,6 +1309,12 @@ export class AgentSession {
 	 */
 	#sessionTransitionTail: Promise<void> = Promise.resolve();
 	#sessionTransitionContext = new AsyncLocalStorage<{ active: boolean }>();
+	/**
+	 * Per-emission authority for transition lifecycle handlers. A handler that
+	 * outlives its emit (including through the extension runner timeout) retains
+	 * this object, which is invalidated before the transition can continue.
+	 */
+	#sessionTransitionLifecycleAuthority = new AsyncLocalStorage<{ valid: boolean }>();
 
 	#promptTemplates: PromptTemplate[];
 	#slashCommands: FileSlashCommand[];
@@ -6858,11 +6864,13 @@ export class AgentSession {
 
 		// Emit session_before_switch event with reason "new" (can be cancelled)
 		if (this.#extensionRunner?.hasHandlers("session_before_switch")) {
-			const result = (await this.#extensionRunner.emit({
-				type: "session_before_switch",
-				reason: "new",
-				switchAttemptId,
-			})) as SessionBeforeSwitchResult | undefined;
+			const result = (await this.#emitSessionTransitionLifecycleEvent(() =>
+				this.#extensionRunner!.emit({
+					type: "session_before_switch",
+					reason: "new",
+					switchAttemptId,
+				}),
+			)) as SessionBeforeSwitchResult | undefined;
 
 			if (result?.cancel) {
 				return false;
@@ -6927,12 +6935,14 @@ export class AgentSession {
 
 		// Emit session_switch event with reason "new" to hooks
 		if (this.#extensionRunner) {
-			await this.#extensionRunner.emit({
-				type: "session_switch",
-				reason: "new",
-				previousSessionFile,
-				previousSessionId,
-			});
+			await this.#emitSessionTransitionLifecycleEvent(() =>
+				this.#extensionRunner!.emit({
+					type: "session_switch",
+					reason: "new",
+					previousSessionFile,
+					previousSessionId,
+				}),
+			);
 		}
 
 		return true;
@@ -7003,11 +7013,13 @@ export class AgentSession {
 
 		// Emit session_before_switch event with reason "fork" (can be cancelled)
 		if (this.#extensionRunner?.hasHandlers("session_before_switch")) {
-			const result = (await this.#extensionRunner.emit({
-				type: "session_before_switch",
-				reason: "fork",
-				switchAttemptId,
-			})) as SessionBeforeSwitchResult | undefined;
+			const result = (await this.#emitSessionTransitionLifecycleEvent(() =>
+				this.#extensionRunner!.emit({
+					type: "session_before_switch",
+					reason: "fork",
+					switchAttemptId,
+				}),
+			)) as SessionBeforeSwitchResult | undefined;
 
 			if (result?.cancel) {
 				return false;
@@ -7050,12 +7062,14 @@ export class AgentSession {
 
 		// Emit session_switch event with reason "fork" to hooks
 		if (this.#extensionRunner) {
-			await this.#extensionRunner.emit({
-				type: "session_switch",
-				reason: "fork",
-				previousSessionFile,
-				previousSessionId,
-			});
+			await this.#emitSessionTransitionLifecycleEvent(() =>
+				this.#extensionRunner!.emit({
+					type: "session_switch",
+					reason: "fork",
+					previousSessionFile,
+					previousSessionId,
+				}),
+			);
 		}
 
 		return true;
@@ -11330,15 +11344,20 @@ export class AgentSession {
 		previousSessionFile: string | undefined,
 	): Promise<void> {
 		try {
-			await this.#extensionRunner?.emit({
-				type: "session_switch_rollback",
-				reason: "resume",
-				targetSessionFile,
-				switchAttemptId,
-				outcome,
-				previousSessionFile,
-				previousSessionId,
-			});
+			const extensionRunner = this.#extensionRunner;
+			if (extensionRunner) {
+				await this.#emitSessionTransitionLifecycleEvent(() =>
+					extensionRunner.emit({
+						type: "session_switch_rollback",
+						reason: "resume",
+						targetSessionFile,
+						switchAttemptId,
+						outcome,
+						previousSessionFile,
+						previousSessionId,
+					}),
+				);
+			}
 		} catch (emitError) {
 			logger.warn("Failed to emit session switch rollback event", {
 				outcome,
@@ -11349,6 +11368,17 @@ export class AgentSession {
 				error: String(emitError),
 			});
 		}
+	}
+
+	async #emitSessionTransitionLifecycleEvent<T>(emit: () => Promise<T>): Promise<T> {
+		const authority = { valid: true };
+		return this.#sessionTransitionLifecycleAuthority.run(authority, async () => {
+			try {
+				return await emit();
+			} finally {
+				authority.valid = false;
+			}
+		});
 	}
 
 	#queueSessionTransition<T>(operation: () => Promise<T>): Promise<T> {
@@ -11395,12 +11425,14 @@ export class AgentSession {
 			: true;
 		// Emit session_before_switch event (can be cancelled)
 		if (this.#extensionRunner?.hasHandlers("session_before_switch")) {
-			const result = (await this.#extensionRunner.emit({
-				type: "session_before_switch",
-				reason: "resume",
-				targetSessionFile: sessionPath,
-				switchAttemptId,
-			})) as SessionBeforeSwitchResult | undefined;
+			const result = (await this.#emitSessionTransitionLifecycleEvent(() =>
+				this.#extensionRunner!.emit({
+					type: "session_before_switch",
+					reason: "resume",
+					targetSessionFile: sessionPath,
+					switchAttemptId,
+				}),
+			)) as SessionBeforeSwitchResult | undefined;
 
 			if (result?.cancel) {
 				await this.#emitSessionSwitchRollback(
@@ -11471,12 +11503,14 @@ export class AgentSession {
 
 			// Emit session_switch event to hooks
 			if (this.#extensionRunner) {
-				await this.#extensionRunner.emit({
-					type: "session_switch",
-					reason: "resume",
-					previousSessionFile,
-					previousSessionId,
-				});
+				await this.#emitSessionTransitionLifecycleEvent(() =>
+					this.#extensionRunner!.emit({
+						type: "session_switch",
+						reason: "resume",
+						previousSessionFile,
+						previousSessionId,
+					}),
+				);
 			}
 
 			this.agent.replaceMessages(sessionContext.messages);
@@ -12437,6 +12471,19 @@ export class AgentSession {
 
 	#hasStreamingExtensionHandlers(): boolean {
 		return this.hasExtensionHandlers("message_update");
+	}
+
+	/**
+	 * Reject a runtime action resumed after its transition lifecycle emission ended.
+	 * Runtime adapters call this immediately before invoking a mutating session action.
+	 */
+	assertExtensionRuntimeActionAllowed(): void {
+		const authority = this.#sessionTransitionLifecycleAuthority.getStore();
+		if (authority && !authority.valid) {
+			throw new Error(
+				"Extension runtime action is no longer authorized after its session-transition lifecycle event returned",
+			);
+		}
 	}
 
 	/**

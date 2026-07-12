@@ -37,46 +37,77 @@ export async function initializeExtensions(session: AgentSession, options: Initi
 
 	const { reportSendError, reportRuntimeError, onShutdown, uiContext } = options;
 	const shutdown = onShutdown ?? (() => {});
+	const assertMutationAllowed = () => session.assertExtensionRuntimeActionAllowed();
 
 	runner.initialize(
 		// ExtensionActions
 		{
 			sendMessage: (message, sendOptions) => {
+				assertMutationAllowed();
 				session.sendCustomMessage(message, sendOptions).catch(e => {
 					reportSendError("extension_send", e instanceof Error ? e : new Error(String(e)));
 				});
 			},
 			sendUserMessage: (content, sendOptions) => {
+				assertMutationAllowed();
 				session.sendUserMessage(content, sendOptions).catch(e => {
 					reportSendError("extension_send_user", e instanceof Error ? e : new Error(String(e)));
 				});
 			},
 			appendEntry: (customType, data) => {
+				assertMutationAllowed();
 				session.sessionManager.appendCustomEntry(customType, data);
 			},
 			setLabel: (targetId, label) => {
+				assertMutationAllowed();
 				session.sessionManager.appendLabelChange(targetId, label);
 			},
 			getActiveTools: () => session.getActiveToolNames(),
 			getAllTools: () => session.getAllToolNames(),
-			setActiveTools: (toolNames: string[]) => session.setActiveToolsByName(toolNames),
+			setActiveTools: (toolNames: string[]) => {
+				assertMutationAllowed();
+				return session.setActiveToolsByName(toolNames);
+			},
 			getCommands: () => getSessionSlashCommands(session),
-			setModel: model => runExtensionSetModel(session, model),
+			setModel: model => {
+				assertMutationAllowed();
+				return runExtensionSetModel(session, model);
+			},
 			getThinkingLevel: () => session.thinkingLevel,
-			setThinkingLevel: (level, persist) => session.setThinkingLevel(level, persist),
+			setThinkingLevel: (level, persist) => {
+				assertMutationAllowed();
+				session.setThinkingLevel(level, persist);
+			},
 			getThinkingVisibility: () => session.getThinkingVisibility(),
-			setThinkingVisibility: (visibility, persist) => session.setThinkingVisibility(visibility, persist),
-			cycleThinkingLevel: () => session.cycleThinkingLevel(),
-			cycleThinkingLevelForControl: () => session.cycleThinkingLevelForControl(),
-			setThinkingLevelForControl: (level, persist) => session.setThinkingLevelForControl(level, persist),
-			setThinkingVisibilityForControl: (visibility, persist) =>
-				session.setThinkingVisibilityForControl(visibility, persist),
-			setModelTemporaryForControl: (model, expectedSessionId) =>
-				session.setModelTemporaryForControl(model, expectedSessionId),
+			setThinkingVisibility: (visibility, persist) => {
+				assertMutationAllowed();
+				session.setThinkingVisibility(visibility, persist);
+			},
+			cycleThinkingLevel: () => {
+				assertMutationAllowed();
+				return session.cycleThinkingLevel();
+			},
+			cycleThinkingLevelForControl: () => {
+				assertMutationAllowed();
+				return session.cycleThinkingLevelForControl();
+			},
+			setThinkingLevelForControl: (level, persist) => {
+				assertMutationAllowed();
+				return session.setThinkingLevelForControl(level, persist);
+			},
+			setThinkingVisibilityForControl: (visibility, persist) => {
+				assertMutationAllowed();
+				return session.setThinkingVisibilityForControl(visibility, persist);
+			},
+			setModelTemporaryForControl: (model, expectedSessionId) => {
+				assertMutationAllowed();
+				return session.setModelTemporaryForControl(model, expectedSessionId);
+			},
 			fetchUsageReportsForControl: () => session.fetchUsageReportsForControl(),
 			getThinkingScopeForControl: () => session.getThinkingScopeForControl(),
 			getSessionName: () => session.sessionManager.getSessionName(),
 			setSessionName: async name => {
+				assertMutationAllowed();
 				await session.sessionManager.setSessionName(name, "user");
 			},
 		},
@@ -84,19 +115,29 @@ export async function initializeExtensions(session: AgentSession, options: Initi
 		{
 			getModel: () => session.model,
 			isIdle: () => !session.isStreaming,
-			abort: () => session.abort(),
+			abort: () => {
+				assertMutationAllowed();
+				return session.abort();
+			},
 			hasPendingMessages: () => session.queuedMessageCount > 0,
-			shutdown,
+			shutdown: () => {
+				assertMutationAllowed();
+				shutdown();
+			},
 			getContextUsage: () => session.getContextUsage(),
 			getSystemPrompt: () => session.systemPrompt,
 			getWorkflowGate: () => session.getWorkflowGateEmitter(),
-			compact: instructionsOrOptions => runExtensionCompact(session, instructionsOrOptions),
+			compact: instructionsOrOptions => {
+				assertMutationAllowed();
+				return runExtensionCompact(session, instructionsOrOptions);
+			},
 		},
 		// ExtensionCommandContextActions — commands invokable via prompt("/command")
 		{
 			getContextUsage: () => session.getContextUsage(),
 			waitForIdle: () => session.agent.waitForIdle(),
 			newSession: async newOptions => {
+				assertMutationAllowed();
 				const success = await session.newSession({ parentSession: newOptions?.parentSession });
 				if (success && newOptions?.setup) {
 					await newOptions.setup(session.sessionManager);
@@ -104,21 +145,28 @@ export async function initializeExtensions(session: AgentSession, options: Initi
 				return { cancelled: !success };
 			},
 			branch: async entryId => {
+				assertMutationAllowed();
 				const result = await session.branch(entryId);
 				return { cancelled: result.cancelled };
 			},
 			navigateTree: async (targetId, navOptions) => {
+				assertMutationAllowed();
 				const result = await session.navigateTree(targetId, { summarize: navOptions?.summarize });
 				return { cancelled: result.cancelled };
 			},
 			switchSession: async sessionPath => {
+				assertMutationAllowed();
 				const success = await session.switchSession(sessionPath);
 				return { cancelled: !success };
 			},
 			reload: async () => {
+				assertMutationAllowed();
 				await session.reload();
 			},
-			compact: instructionsOrOptions => runExtensionCompact(session, instructionsOrOptions),
+			compact: instructionsOrOptions => {
+				assertMutationAllowed();
+				return runExtensionCompact(session, instructionsOrOptions);
+			},
 		},
 		uiContext,
 	);

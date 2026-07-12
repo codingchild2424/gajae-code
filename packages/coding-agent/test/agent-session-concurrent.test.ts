@@ -6,7 +6,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import { Agent, AgentBusyError, type AgentTool } from "@gajae-code/agent-core";
+import { Agent, AgentBusyError, type AgentTool, ThinkingLevel } from "@gajae-code/agent-core";
 import { type AssistantMessage, getBundledModel, type Message, type ToolCall } from "@gajae-code/ai";
 import { createMockModel } from "@gajae-code/ai/providers/mock";
 import { AssistantMessageEventStream } from "@gajae-code/ai/utils/event-stream";
@@ -16,12 +16,17 @@ import { ModelRegistry } from "@gajae-code/coding-agent/config/model-registry";
 import { Settings } from "@gajae-code/coding-agent/config/settings";
 import { TtsrManager } from "@gajae-code/coding-agent/export/ttsr";
 import type { ExtensionRunner } from "@gajae-code/coding-agent/extensibility/extensions/runner";
+import type {
+	ExtensionActions,
+	ExtensionContextActions,
+} from "@gajae-code/coding-agent/extensibility/extensions/types";
 import { AgentSession } from "@gajae-code/coding-agent/session/agent-session";
 import { AuthStorage } from "@gajae-code/coding-agent/session/auth-storage";
 import { convertToLlm } from "@gajae-code/coding-agent/session/messages";
 import { SessionManager } from "@gajae-code/coding-agent/session/session-manager";
 import { Snowflake } from "@gajae-code/utils";
 import * as z from "zod/v4";
+import { initializeExtensions } from "../src/modes/runtime-init";
 import { createAssistantMessage } from "./helpers/agent-session-setup";
 
 // Mock stream that mimics AssistantMessageEventStream
@@ -421,6 +426,85 @@ describe("AgentSession concurrent prompt guard", () => {
 			previousSessionFile,
 			previousSessionId,
 		});
+	});
+
+	it("expires timed-out before-switch runtime authority before stale handlers reach the successor", async () => {
+		const model = getBundledModel("anthropic", "claude-sonnet-4-5")!;
+		const staleModel = { ...model, id: "stale-extension-model" };
+		const releaseStaleMutations = Promise.withResolvers<void>();
+		let actions: ExtensionActions | undefined;
+		let contextActions: ExtensionContextActions | undefined;
+		let lifecycleTransitionError: unknown;
+		let normalMutationSessionId: string | undefined;
+		let staleMutations: Promise<PromiseSettledResult<unknown>[]> | undefined;
+		const extensionRunner = {
+			hasHandlers: vi.fn((eventType: string) => eventType === "session_before_switch"),
+			emit: vi.fn(async (event: { type: string }) => {
+				if (event.type !== "session_before_switch") return;
+				if (!actions || !contextActions) throw new Error("Extension actions were not initialized");
+
+				normalMutationSessionId = session.sessionId;
+				actions.appendEntry("before-switch-entry", { session: "A" });
+				try {
+					await session.newSession();
+				} catch (error) {
+					lifecycleTransitionError = error;
+				}
+				staleMutations = (async () => {
+					await releaseStaleMutations.promise;
+					return Promise.allSettled([
+						Promise.resolve().then(() => actions!.setModel(staleModel)),
+						Promise.resolve().then(() => actions!.setThinkingLevel(ThinkingLevel.High)),
+						Promise.resolve().then(() => contextActions!.compact()),
+						Promise.resolve().then(() => actions!.sendUserMessage("stale message", { deliverAs: "steer" })),
+						Promise.resolve().then(() => actions!.appendEntry("stale-entry", { session: "B" })),
+					]);
+				})();
+			}),
+			initialize: vi.fn((capturedActions: ExtensionActions, capturedContextActions: ExtensionContextActions) => {
+				actions = capturedActions;
+				contextActions = capturedContextActions;
+			}),
+			onError: vi.fn(),
+		} as unknown as ExtensionRunner;
+		const currentSessionManager = await createPersistedTransitionSession(extensionRunner);
+		const originalSessionId = currentSessionManager.getSessionId();
+		const appendCustomEntry = vi.spyOn(currentSessionManager, "appendCustomEntry");
+		const target = await createTransitionTargetSession("target session B");
+
+		await initializeExtensions(session, {
+			reportSendError: () => {},
+			reportRuntimeError: () => {},
+		});
+		expect(await session.switchSession(target.sessionFile)).toBe(true);
+		expect(session.sessionId).toBe(target.sessionId);
+		expect(normalMutationSessionId).toBe(originalSessionId);
+		expect(appendCustomEntry).toHaveBeenCalledTimes(1);
+		expect((lifecycleTransitionError as Error).message).toBe(
+			"Cannot start a session transition from a session transition lifecycle handler",
+		);
+
+		const targetEntries = session.sessionManager.getEntries();
+		const targetMessages = [...session.messages];
+		const targetModelId = session.model?.id;
+		const targetThinkingLevel = session.thinkingLevel;
+		const targetQueuedMessages = session.getQueuedMessages();
+		releaseStaleMutations.resolve();
+
+		const results = await staleMutations!;
+		expect(results.map(result => result.status)).toEqual([
+			"rejected",
+			"rejected",
+			"rejected",
+			"rejected",
+			"rejected",
+		]);
+		expect(appendCustomEntry).toHaveBeenCalledTimes(1);
+		expect(session.sessionManager.getEntries()).toEqual(targetEntries);
+		expect(session.messages).toEqual(targetMessages);
+		expect(session.model?.id).toBe(targetModelId);
+		expect(session.thinkingLevel).toBe(targetThinkingLevel);
+		expect(session.getQueuedMessages()).toEqual(targetQueuedMessages);
 	});
 
 	it("emits distinct rollback-correlated IDs for concurrent cancelled resume attempts", async () => {
