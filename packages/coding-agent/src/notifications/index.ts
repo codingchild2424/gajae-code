@@ -1045,21 +1045,17 @@ function registerInteractiveAnswerSource(
 	});
 }
 
-/** Extract the session id from a `<timestamp>_<uuid>.jsonl` session file path. */
-function sessionIdFromFile(file: string | undefined): string | undefined {
-	if (!file) return undefined;
-	const base = path.basename(file).replace(/\.jsonl$/, "");
-	const underscore = base.indexOf("_");
-	return underscore >= 0 ? base.slice(underscore + 1) : undefined;
-}
-
 export function createNotificationsExtension(api: ExtensionAPI, options: { settings?: Settings } = {}): void {
 	const runtimes = new Map<string, SessionRuntime>();
 	const disabledSessions = new Set<string>();
-	// A resume fence is owned by the exact runtime it disabled. Rollback only
-	// restores that runtime after the session manager has retained/restored its
-	// original logical session.
-	const resumeFences = new Map<SessionRuntime, { sessionId: string; targetSessionFile: string }>();
+	// A resume fence is owned by the exact runtime it disabled. Each pre-switch
+	// attempt replaces that runtime's active fence; rollback can restore it only
+	// after the session manager has retained/restored its original logical session
+	// for that exact attempt.
+	const resumeFences = new Map<
+		SessionRuntime,
+		{ sessionId: string; targetSessionFile: string; switchAttemptId: string }
+	>();
 
 	const sessionId = (ctx: ExtensionContext): string => ctx.sessionManager.getSessionId();
 	const sleep = (ms: number): Promise<void> => new Promise(resolve => setTimeout(resolve, ms));
@@ -1701,7 +1697,11 @@ export function createNotificationsExtension(api: ExtensionAPI, options: { setti
 		const id = sessionId(ctx);
 		const rt = runtimes.get(id);
 		if (!rt) return;
-		resumeFences.set(rt, { sessionId: id, targetSessionFile: event.targetSessionFile });
+		resumeFences.set(rt, {
+			sessionId: id,
+			targetSessionFile: event.targetSessionFile,
+			switchAttemptId: event.switchAttemptId,
+		});
 		rt.acceptingInbound = false;
 		await Promise.allSettled([...rt.activeControlTasks]);
 	});
@@ -1716,7 +1716,8 @@ export function createNotificationsExtension(api: ExtensionAPI, options: { setti
 		if (
 			!fence ||
 			fence.sessionId !== event.previousSessionId ||
-			fence.targetSessionFile !== event.targetSessionFile
+			fence.targetSessionFile !== event.targetSessionFile ||
+			fence.switchAttemptId !== event.switchAttemptId
 		) {
 			return;
 		}
@@ -1737,7 +1738,7 @@ export function createNotificationsExtension(api: ExtensionAPI, options: { setti
 	// session's own discovery + topic rather than hijacking this terminal's.
 	api.on("session_switch", async (event, ctx) => {
 		const newId = sessionId(ctx);
-		const prevId = sessionIdFromFile(event.previousSessionFile);
+		const prevId = event.previousSessionId;
 		if (!prevId || prevId === newId) return;
 
 		if (event.reason === "resume") {

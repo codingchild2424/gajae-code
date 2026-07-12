@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import * as path from "node:path";
-import { Agent, ThinkingLevel } from "@gajae-code/agent-core";
+import { Agent, type AgentTool, ThinkingLevel } from "@gajae-code/agent-core";
 import { Effort, getBundledModel, type Model, type UsageReport } from "@gajae-code/ai";
 import { ModelRegistry } from "@gajae-code/coding-agent/config/model-registry";
 import { Settings } from "@gajae-code/coding-agent/config/settings";
@@ -9,6 +9,7 @@ import { AgentSession } from "@gajae-code/coding-agent/session/agent-session";
 import { AuthStorage } from "@gajae-code/coding-agent/session/auth-storage";
 import { SessionManager } from "@gajae-code/coding-agent/session/session-manager";
 import { TempDir } from "@gajae-code/utils";
+import * as z from "zod/v4";
 
 describe("issue #775: per-model defaultLevel", () => {
 	let tempDir: TempDir;
@@ -143,6 +144,78 @@ describe("issue #775: per-model defaultLevel", () => {
 
 		expect(await session.setModelTemporaryForControl(opus, "retired-session")).toBe(false);
 		expect(session.model?.id).toBe(sonnet.id);
+	});
+
+	it("fences held model-control prompt rebuilds after the logical session changes", async () => {
+		const sonnet = getSonnet();
+		const opus = getOpus();
+		const createTool = (name: string): AgentTool => ({
+			name,
+			label: name,
+			description: `${name} tool`,
+			parameters: z.object({}),
+			strict: true,
+			async execute() {
+				return { content: [{ type: "text", text: `${name} executed` }] };
+			},
+		});
+		const editTool = createTool("edit");
+		const readTool = createTool("read");
+		const agent = new Agent({
+			initialState: {
+				model: sonnet,
+				systemPrompt: ["initial prompt"],
+				tools: [editTool],
+				messages: [],
+			},
+		});
+		const sessionManager = SessionManager.inMemory();
+		const settings = Settings.isolated();
+		vi.spyOn(settings, "getEditVariantForModel").mockImplementation(model =>
+			model?.includes(opus.id) ? "patch" : "hashline",
+		);
+		const authStorage = await AuthStorage.create(path.join(tempDir.path(), "testauth-control-prompt-fence.db"));
+		authStorages.push(authStorage);
+		authStorage.setRuntimeApiKey("anthropic", "test-key");
+		const firstPromptRebuildStarted = Promise.withResolvers<void>();
+		const releaseFirstPromptRebuild = Promise.withResolvers<void>();
+		let rebuildCount = 0;
+		session = new AgentSession({
+			agent,
+			sessionManager,
+			settings,
+			modelRegistry: new ModelRegistry(authStorage, path.join(tempDir.path(), "models-control-prompt-fence.yml")),
+			toolRegistry: new Map([
+				[editTool.name, editTool],
+				[readTool.name, readTool],
+			]),
+			rebuildSystemPrompt: async toolNames => {
+				rebuildCount++;
+				if (rebuildCount === 1) {
+					firstPromptRebuildStarted.resolve();
+					await releaseFirstPromptRebuild.promise;
+					return { systemPrompt: ["stale model-control prompt"] };
+				}
+				return { systemPrompt: [`new session prompt: ${toolNames.join(",")}`] };
+			},
+		});
+
+		const expectedSessionId = sessionManager.getSessionId();
+		const control = session.setModelTemporaryForControl(opus, expectedSessionId);
+		await firstPromptRebuildStarted.promise;
+
+		await sessionManager.newSession();
+		expect(sessionManager.getSessionId()).not.toBe(expectedSessionId);
+		await session.setActiveToolsByName(["read"]);
+		expect(agent.state.systemPrompt).toEqual(["new session prompt: read"]);
+
+		releaseFirstPromptRebuild.resolve();
+		expect(await control).toBe(false);
+		expect(agent.state.systemPrompt).toEqual(["new session prompt: read"]);
+		expect(rebuildCount).toBe(2);
+
+		await session.setActiveToolsByName(["read"]);
+		expect(rebuildCount).toBe(2);
 	});
 
 	it("projects only canonical secret-safe usage windows for the active provider", async () => {

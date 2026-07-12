@@ -4284,10 +4284,10 @@ export class AgentSession {
 		return resolveEditMode(this.#getEditModeSession());
 	}
 
-	async #syncEditToolModeAfterModelChange(previousEditMode: EditMode): Promise<void> {
+	async #syncEditToolModeAfterModelChange(previousEditMode: EditMode, expectedSessionId?: string): Promise<void> {
 		const currentEditMode = this.#resolveActiveEditMode();
 		if (previousEditMode !== currentEditMode && this.getActiveToolNames().includes("edit")) {
-			await this.refreshBaseSystemPrompt();
+			await this.refreshBaseSystemPrompt(expectedSessionId);
 		}
 	}
 
@@ -4745,11 +4745,13 @@ export class AgentSession {
 		});
 	}
 	/** Rebuild the base system prompt using the current active tool set. */
-	async refreshBaseSystemPrompt(): Promise<void> {
+	async refreshBaseSystemPrompt(expectedSessionId?: string): Promise<void> {
 		if (!this.#rebuildSystemPrompt) return;
 		const activeToolNames = this.getActiveToolNames();
 		const built = await this.#rebuildSystemPrompt(activeToolNames, this.#toolRegistry);
+		if (expectedSessionId !== undefined) this.#assertExpectedControlSession(expectedSessionId);
 		this.#baseSystemPrompt = built.systemPrompt;
+		if (expectedSessionId !== undefined) this.#assertExpectedControlSession(expectedSessionId);
 		this.agent.setSystemPrompt(this.#baseSystemPrompt);
 		// Refresh the cached signature so a subsequent `#applyActiveToolsByName` with
 		// the same tool set does not re-rebuild on top of the explicit refresh we
@@ -4757,6 +4759,7 @@ export class AgentSession {
 		const activeTools = activeToolNames
 			.map(name => this.#toolRegistry.get(name))
 			.filter((tool): tool is AgentTool => tool != null);
+		if (expectedSessionId !== undefined) this.#assertExpectedControlSession(expectedSessionId);
 		this.#lastAppliedToolSignature = this.#computeAppliedToolSignature(activeToolNames, activeTools);
 	}
 
@@ -6831,6 +6834,8 @@ export class AgentSession {
 	async newSession(options?: NewSessionOptions): Promise<boolean> {
 		await this.#waitForReasoningMutations();
 		const previousSessionFile = this.sessionFile;
+		const previousSessionId = this.sessionManager.getSessionId();
+		const switchAttemptId = crypto.randomUUID();
 		const nextDiscoverySessionToolNames = this.#mcpDiscoveryEnabled
 			? [
 					...this.#getActiveNonMCPToolNames(),
@@ -6843,6 +6848,7 @@ export class AgentSession {
 			const result = (await this.#extensionRunner.emit({
 				type: "session_before_switch",
 				reason: "new",
+				switchAttemptId,
 			})) as SessionBeforeSwitchResult | undefined;
 
 			if (result?.cancel) {
@@ -6912,6 +6918,7 @@ export class AgentSession {
 				type: "session_switch",
 				reason: "new",
 				previousSessionFile,
+				previousSessionId,
 			});
 		}
 
@@ -6974,12 +6981,15 @@ export class AgentSession {
 	 */
 	async fork(): Promise<boolean> {
 		const previousSessionFile = this.sessionFile;
+		const previousSessionId = this.sessionManager.getSessionId();
+		const switchAttemptId = crypto.randomUUID();
 
 		// Emit session_before_switch event with reason "fork" (can be cancelled)
 		if (this.#extensionRunner?.hasHandlers("session_before_switch")) {
 			const result = (await this.#extensionRunner.emit({
 				type: "session_before_switch",
 				reason: "fork",
+				switchAttemptId,
 			})) as SessionBeforeSwitchResult | undefined;
 
 			if (result?.cancel) {
@@ -7027,6 +7037,7 @@ export class AgentSession {
 				type: "session_switch",
 				reason: "fork",
 				previousSessionFile,
+				previousSessionId,
 			});
 		}
 
@@ -7142,7 +7153,7 @@ export class AgentSession {
 		);
 		this.settings.getStorage()?.recordModelUsage(`${model.provider}/${model.id}`);
 		this.#applyResolvedThinkingLevel(this.#resolveRequestedThinkingLevel());
-		await this.#syncEditToolModeAfterModelChange(previousEditMode);
+		await this.#syncEditToolModeAfterModelChange(previousEditMode, options?.expectedSessionId);
 	}
 
 	/**
@@ -11297,6 +11308,7 @@ export class AgentSession {
 	async #emitSessionSwitchRollback(
 		outcome: "cancelled" | "error",
 		targetSessionFile: string,
+		switchAttemptId: string,
 		previousSessionId: string,
 		previousSessionFile: string | undefined,
 	): Promise<void> {
@@ -11305,6 +11317,7 @@ export class AgentSession {
 				type: "session_switch_rollback",
 				reason: "resume",
 				targetSessionFile,
+				switchAttemptId,
 				outcome,
 				previousSessionFile,
 				previousSessionId,
@@ -11315,6 +11328,7 @@ export class AgentSession {
 				targetSessionFile,
 				previousSessionFile,
 				previousSessionId,
+				switchAttemptId,
 				error: String(emitError),
 			});
 		}
@@ -11328,6 +11342,7 @@ export class AgentSession {
 	 */
 	async switchSession(sessionPath: string): Promise<boolean> {
 		const previousSessionId = this.sessionManager.getSessionId();
+		const switchAttemptId = crypto.randomUUID();
 		this.abortCompaction();
 		await this.#waitForReasoningMutations();
 
@@ -11341,10 +11356,17 @@ export class AgentSession {
 				type: "session_before_switch",
 				reason: "resume",
 				targetSessionFile: sessionPath,
+				switchAttemptId,
 			})) as SessionBeforeSwitchResult | undefined;
 
 			if (result?.cancel) {
-				await this.#emitSessionSwitchRollback("cancelled", sessionPath, previousSessionId, previousSessionFile);
+				await this.#emitSessionSwitchRollback(
+					"cancelled",
+					sessionPath,
+					switchAttemptId,
+					previousSessionId,
+					previousSessionFile,
+				);
 				return false;
 			}
 		}
@@ -11410,6 +11432,7 @@ export class AgentSession {
 					type: "session_switch",
 					reason: "resume",
 					previousSessionFile,
+					previousSessionId,
 				});
 			}
 
@@ -11513,7 +11536,13 @@ export class AgentSession {
 			this.agent.serviceTier = previousServiceTier;
 			this.#syncTodoPhasesFromBranch();
 			this.#reconnectToAgent();
-			await this.#emitSessionSwitchRollback("error", sessionPath, previousSessionId, previousSessionFile);
+			await this.#emitSessionSwitchRollback(
+				"error",
+				sessionPath,
+				switchAttemptId,
+				previousSessionId,
+				previousSessionFile,
+			);
 			if (restoreMcpError) {
 				throw restoreMcpError;
 			}

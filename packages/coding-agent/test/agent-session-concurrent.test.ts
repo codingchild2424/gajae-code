@@ -350,6 +350,7 @@ describe("AgentSession concurrent prompt guard", () => {
 		await targetSessionManager.close();
 		if (!targetSessionFile) throw new Error("Expected target session file");
 		const previousSessionFile = currentSessionManager.getSessionFile();
+		const previousSessionId = currentSessionManager.getSessionId();
 		if (!previousSessionFile) throw new Error("Expected current session file");
 
 		const settings = Settings.isolated();
@@ -386,10 +387,11 @@ describe("AgentSession concurrent prompt guard", () => {
 			type: "session_switch",
 			reason: "resume",
 			previousSessionFile,
+			previousSessionId,
 		});
 	});
 
-	it("emits session_switch_rollback when a resume switch is cancelled", async () => {
+	it("emits distinct rollback-correlated IDs for concurrent cancelled resume attempts", async () => {
 		const model = getBundledModel("anthropic", "claude-sonnet-4-5")!;
 		const agent = new Agent({
 			getApiKey: () => "test-key",
@@ -402,11 +404,17 @@ describe("AgentSession concurrent prompt guard", () => {
 		if (!previousSessionFile) throw new Error("Expected current session file");
 		const targetSessionFile = path.join(tempDir, "cancelled-target.jsonl");
 		const emittedEvents: Array<Record<string, unknown>> = [];
+		const beforeSwitchEvents: Array<Record<string, unknown>> = [];
+		const beforeSwitchGates = [Promise.withResolvers<{ cancel: true }>(), Promise.withResolvers<{ cancel: true }>()];
 		const extensionRunner = {
 			hasHandlers: vi.fn((eventType: string) => eventType === "session_before_switch"),
 			emit: vi.fn(async (event: { type: string }) => {
-				emittedEvents.push(event);
-				if (event.type === "session_before_switch") return { cancel: true };
+				const eventRecord = event as Record<string, unknown>;
+				emittedEvents.push(eventRecord);
+				if (event.type === "session_before_switch") {
+					beforeSwitchEvents.push(eventRecord);
+					return beforeSwitchGates[beforeSwitchEvents.length - 1]!.promise;
+				}
 			}),
 		} as unknown as ExtensionRunner;
 		const authStorage = await AuthStorage.create(path.join(tempDir, "testauth-switch-cancelled.db"));
@@ -420,19 +428,31 @@ describe("AgentSession concurrent prompt guard", () => {
 			extensionRunner,
 		});
 
-		expect(await session.switchSession(targetSessionFile)).toBe(false);
+		const firstAttempt = session.switchSession(targetSessionFile);
+		const secondAttempt = session.switchSession(targetSessionFile);
+		await waitFor(() => beforeSwitchEvents.length === 2);
+
+		const switchAttemptIds = beforeSwitchEvents.map(event => event.switchAttemptId);
+		expect(switchAttemptIds.every(id => typeof id === "string")).toBe(true);
+		expect(new Set(switchAttemptIds).size).toBe(2);
+
+		for (const gate of beforeSwitchGates) gate.resolve({ cancel: true });
+		expect(await Promise.all([firstAttempt, secondAttempt])).toEqual([false, false]);
 		expect(session.sessionFile).toBe(previousSessionFile);
-		expect(emittedEvents).toEqual([
-			{ type: "session_before_switch", reason: "resume", targetSessionFile },
-			{
+
+		const rollbackEvents = emittedEvents.filter(event => event.type === "session_switch_rollback");
+		expect(rollbackEvents).toHaveLength(2);
+		for (const switchAttemptId of switchAttemptIds) {
+			expect(rollbackEvents).toContainEqual({
 				type: "session_switch_rollback",
 				reason: "resume",
 				targetSessionFile,
 				outcome: "cancelled",
 				previousSessionFile,
 				previousSessionId,
-			},
-		]);
+				switchAttemptId,
+			});
+		}
 	});
 
 	it("emits session_switch_rollback after restoring the current session from a target load error", async () => {
@@ -495,17 +515,20 @@ describe("AgentSession concurrent prompt guard", () => {
 		expect(session.sessionFile).toBe(previousSessionFile);
 		expect(session.messages).toHaveLength(1);
 		expect(session.messages[0]).toMatchObject({ role: "user", content: "current session" });
-		expect(emittedEvents).toEqual([
-			{ type: "session_before_switch", reason: "resume", targetSessionFile },
-			{
-				type: "session_switch_rollback",
-				reason: "resume",
-				targetSessionFile,
-				outcome: "error",
-				previousSessionFile,
-				previousSessionId,
-			},
-		]);
+		expect(emittedEvents).toHaveLength(2);
+		const beforeSwitchEvent = emittedEvents[0]!;
+		const rollbackEvent = emittedEvents[1]!;
+		expect(beforeSwitchEvent).toMatchObject({ type: "session_before_switch", reason: "resume", targetSessionFile });
+		expect(beforeSwitchEvent.switchAttemptId).toEqual(expect.any(String));
+		expect(rollbackEvent).toMatchObject({
+			type: "session_switch_rollback",
+			reason: "resume",
+			targetSessionFile,
+			outcome: "error",
+			previousSessionFile,
+			previousSessionId,
+			switchAttemptId: beforeSwitchEvent.switchAttemptId,
+		});
 	});
 
 	// Regression: a subscriber that fires the next prompt synchronously from the

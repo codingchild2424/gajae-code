@@ -32,6 +32,8 @@ export interface SessionStartEvent {
 /** Fired before switching to another session (can be cancelled) */
 export interface SessionBeforeSwitchEvent {
 	type: "session_before_switch";
+	/** Unique identifier for this switch attempt. */
+	switchAttemptId: string;
 	/** Reason for the switch */
 	reason: "new" | "resume" | "fork";
 	/** Session file we're switching to (only for "resume") */
@@ -45,12 +47,16 @@ export interface SessionSwitchEvent {
 	reason: "new" | "resume" | "fork";
 	/** Session file we came from */
 	previousSessionFile: string | undefined;
+	/** Authoritative logical session ID we came from. */
+	previousSessionId: string;
 }
 
 /** Fired when a resume switch is rolled back after cancellation or an error */
 export interface SessionSwitchRollbackEvent {
 	type: "session_switch_rollback";
 	reason: "resume";
+	/** Unique identifier for the switch attempt being rolled back. */
+	switchAttemptId: string;
 	/** Session file that was not adopted */
 	targetSessionFile: string;
 	/** Final outcome of the switch attempt */

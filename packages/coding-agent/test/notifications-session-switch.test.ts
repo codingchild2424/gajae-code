@@ -168,7 +168,7 @@ function sendReasoningVisibilityControl(ws: WebSocket, sessionId: string, token:
 	);
 }
 
-test("session_switch reuses the existing topic instead of spawning a new session", async () => {
+test("session_switch reuses the existing topic when /new's previous path is noncanonical", async () => {
 	const prevEnv = process.env.GJC_NOTIFICATIONS;
 	process.env.GJC_NOTIFICATIONS = "1";
 	try {
@@ -219,8 +219,12 @@ test("session_switch reuses the existing topic instead of spawning a new session
 		const previousSessionId = sid;
 		sid = `switch-b-${suffix}`;
 		name = "Renamed Plan";
-		const previousSessionFile = path.join(cwd, ".gjc", "agent", "sessions", `ts_${previousSessionId}.jsonl`);
-		await handlers.get("session_switch")!({ type: "session_switch", reason: "new", previousSessionFile }, ctx);
+		// The event's explicit previousSessionId, not this audit path, identifies the runtime to re-key.
+		const previousSessionFile = path.join(cwd, "audit", "not-a-session-file.jsonl");
+		await handlers.get("session_switch")!(
+			{ type: "session_switch", reason: "new", previousSessionFile, previousSessionId },
+			ctx,
+		);
 
 		// No new "session": the new id does NOT get its own endpoint discovery file,
 		// and the original server keeps serving.
@@ -255,7 +259,7 @@ test("session_switch reuses the existing topic instead of spawning a new session
 	}
 }, 30000);
 
-test("session_switch with missing previousSessionFile is a safe no-op", async () => {
+test("session_switch rekeys from previousSessionId when previousSessionFile is absent", async () => {
 	await withNotifications(async () => {
 		const harness = createHarness("gjc-notif-switch-missing-prev-");
 		const frames = await startAndConnect(harness);
@@ -264,7 +268,7 @@ test("session_switch with missing previousSessionFile is a safe no-op", async ()
 
 		harness.sid = `switch-new-${originalId}`;
 		await harness.handlers.get("session_switch")!(
-			{ type: "session_switch", previousSessionFile: undefined },
+			{ type: "session_switch", reason: "new", previousSessionFile: undefined, previousSessionId: originalId },
 			harness.ctx,
 		);
 		await sleep(250);
@@ -272,12 +276,11 @@ test("session_switch with missing previousSessionFile is a safe no-op", async ()
 		expect(fs.existsSync(originalEndpoint)).toBe(true);
 		expect(fs.existsSync(harness.endpoint(harness.sid))).toBe(false);
 
-		harness.sid = originalId;
 		await harness.handlers.get("agent_start")!({ type: "agent_start" }, harness.ctx);
 		await waitFor(
-			() => frames.some(f => f.type === "activity" && f.state === "busy" && f.sessionId === originalId),
+			() => frames.some(f => f.type === "activity" && f.state === "busy" && f.sessionId === harness.sid),
 			4000,
-			"busy activity for original session id",
+			"busy activity for session rekeyed without previous file",
 		);
 	});
 }, 30000);
@@ -290,7 +293,12 @@ test("session_switch with matching previous and current ids is a safe no-op", as
 		const originalEndpoint = harness.endpoint(originalId);
 
 		await harness.handlers.get("session_switch")!(
-			{ type: "session_switch", previousSessionFile: harness.previousSessionFile(originalId) },
+			{
+				type: "session_switch",
+				reason: "new",
+				previousSessionFile: harness.previousSessionFile(originalId),
+				previousSessionId: originalId,
+			},
 			harness.ctx,
 		);
 		await sleep(250);
@@ -314,7 +322,12 @@ test("session_switch with no runtime for previous id is a safe no-op", async () 
 		const newId = harness.sid;
 
 		await harness.handlers.get("session_switch")!(
-			{ type: "session_switch", previousSessionFile: harness.previousSessionFile(missingPrevId) },
+			{
+				type: "session_switch",
+				reason: "fork",
+				previousSessionFile: harness.previousSessionFile(missingPrevId),
+				previousSessionId: missingPrevId,
+			},
 			harness.ctx,
 		);
 		await sleep(250);
@@ -334,7 +347,12 @@ test("session_switch to unnamed session reuses socket without switch identity fr
 		harness.sid = `switch-b-${originalId}`;
 		harness.name = undefined;
 		await harness.handlers.get("session_switch")!(
-			{ type: "session_switch", previousSessionFile: harness.previousSessionFile(originalId) },
+			{
+				type: "session_switch",
+				reason: "new",
+				previousSessionFile: harness.previousSessionFile(originalId),
+				previousSessionId: originalId,
+			},
 			harness.ctx,
 		);
 		await sleep(250);
@@ -367,13 +385,23 @@ test("session_switch can chain A to B to C while keeping only the original endpo
 		harness.sid = b;
 		harness.name = "Session B";
 		await harness.handlers.get("session_switch")!(
-			{ type: "session_switch", previousSessionFile: harness.previousSessionFile(a) },
+			{
+				type: "session_switch",
+				reason: "new",
+				previousSessionFile: harness.previousSessionFile(a),
+				previousSessionId: a,
+			},
 			harness.ctx,
 		);
 		harness.sid = c;
 		harness.name = "Session C";
 		await harness.handlers.get("session_switch")!(
-			{ type: "session_switch", previousSessionFile: harness.previousSessionFile(b) },
+			{
+				type: "session_switch",
+				reason: "new",
+				previousSessionFile: harness.previousSessionFile(b),
+				previousSessionId: b,
+			},
 			harness.ctx,
 		);
 		await sleep(250);
@@ -404,7 +432,12 @@ test("session_switch reason=resume starts a fresh runtime for the resumed sessio
 		harness.sid = idB;
 		harness.name = "Resumed Session";
 		await harness.handlers.get("session_switch")!(
-			{ type: "session_switch", reason: "resume", previousSessionFile: harness.previousSessionFile(idA) },
+			{
+				type: "session_switch",
+				reason: "resume",
+				previousSessionFile: harness.previousSessionFile(idA),
+				previousSessionId: idA,
+			},
 			harness.ctx,
 		);
 
@@ -474,7 +507,12 @@ test("resume fences in-flight controls and rejects stale handoff/close-grace ing
 		let beforeSwitchFinished = false;
 		const beforeSwitchPromise = Promise.resolve(
 			harness.handlers.get("session_before_switch")!(
-				{ type: "session_before_switch", reason: "resume", targetSessionFile: harness.previousSessionFile(idB) },
+				{
+					type: "session_before_switch",
+					reason: "resume",
+					targetSessionFile: harness.previousSessionFile(idB),
+					switchAttemptId: "resume-stale-control",
+				},
 				harness.ctx,
 			),
 		).then(() => {
@@ -557,7 +595,12 @@ test("resume fences in-flight controls and rejects stale handoff/close-grace ing
 		activeSessionId = idB;
 		const switchPromise = Promise.resolve(
 			harness.handlers.get("session_switch")!(
-				{ type: "session_switch", reason: "resume", previousSessionFile: harness.previousSessionFile(idA) },
+				{
+					type: "session_switch",
+					reason: "resume",
+					previousSessionFile: harness.previousSessionFile(idA),
+					previousSessionId: idA,
+				},
 				harness.ctx,
 			),
 		);
@@ -701,7 +744,12 @@ test("resume fences a target whose filename claims A but whose session header is
 		let beforeSwitchFinished = false;
 		const resumePromise = Promise.resolve(
 			harness.handlers.get("session_before_switch")!(
-				{ type: "session_before_switch", reason: "resume", targetSessionFile },
+				{
+					type: "session_before_switch",
+					reason: "resume",
+					targetSessionFile,
+					switchAttemptId: "resume-disguised-target",
+				},
 				harness.ctx,
 			),
 		)
@@ -711,7 +759,12 @@ test("resume fences a target whose filename claims A but whose session header is
 				harness.name = "Resumed Session";
 				activeSessionId = idB;
 				return harness.handlers.get("session_switch")!(
-					{ type: "session_switch", reason: "resume", previousSessionFile: harness.previousSessionFile(idA) },
+					{
+						type: "session_switch",
+						reason: "resume",
+						previousSessionFile: harness.previousSessionFile(idA),
+						previousSessionId: idA,
+					},
 					harness.ctx,
 				);
 			})
@@ -744,7 +797,12 @@ test("resume reload of the current file leaves inbound controls admitted", async
 		activeSessionId = id;
 
 		await harness.handlers.get("session_before_switch")!(
-			{ type: "session_before_switch", reason: "resume", targetSessionFile: harness.previousSessionFile(id) },
+			{
+				type: "session_before_switch",
+				reason: "resume",
+				targetSessionFile: harness.previousSessionFile(id),
+				switchAttemptId: "resume-same-file",
+			},
 			harness.ctx,
 		);
 		sendReasoningVisibilityControl(ws, id, token, "same-file-resume-control");
@@ -782,7 +840,7 @@ test("resume rollback after a later handler cancellation restores controls with 
 		const targetSessionFile = harness.previousSessionFile(idB);
 
 		await harness.handlers.get("session_before_switch")!(
-			{ type: "session_before_switch", reason: "resume", targetSessionFile },
+			{ type: "session_before_switch", reason: "resume", targetSessionFile, switchAttemptId: "resume-cancelled" },
 			harness.ctx,
 		);
 		sendReasoningVisibilityControl(ws, idA, token, "cancelled-resume-fenced");
@@ -804,6 +862,7 @@ test("resume rollback after a later handler cancellation restores controls with 
 			{
 				type: "session_switch_rollback",
 				reason: "resume",
+				switchAttemptId: "resume-cancelled",
 				outcome: "cancelled",
 				targetSessionFile,
 				previousSessionFile: undefined,
@@ -846,7 +905,7 @@ test("resume rollback after target load failure restores controls with a non-can
 		const targetSessionFile = harness.previousSessionFile(idB);
 
 		await harness.handlers.get("session_before_switch")!(
-			{ type: "session_before_switch", reason: "resume", targetSessionFile },
+			{ type: "session_before_switch", reason: "resume", targetSessionFile, switchAttemptId: "resume-load-error" },
 			harness.ctx,
 		);
 		// Model target adoption, then AgentSession's catch-path state restoration.
@@ -860,6 +919,7 @@ test("resume rollback after target load failure restores controls with a non-can
 			{
 				type: "session_switch_rollback",
 				reason: "resume",
+				switchAttemptId: "resume-load-error",
 				outcome: "error",
 				targetSessionFile,
 				previousSessionFile: path.join(harness.cwd, "rollback-audit-context.jsonl"),
@@ -878,6 +938,191 @@ test("resume rollback after target load failure restores controls with a non-can
 		);
 		expect(frames.find(frame => frame.requestId === "error-resume-restored")).toMatchObject({ status: "ok" });
 		expect(visibilitySessions).toEqual([idA]);
+	});
+}, 30000);
+
+test("superseded same-target resume rollback remains fenced until the current attempt rolls back", async () => {
+	await withNotifications(async () => {
+		const userMessageSessions: string[] = [];
+		const visibilityCalls: Array<{ sessionId: string; global: boolean }> = [];
+		const reasoningLevelCalls: Array<{ sessionId: string; global: boolean }> = [];
+		let activeSessionId: string | undefined;
+		const harness = createHarness("gjc-notif-resume-overlap-", "Original", {
+			getThinkingLevel: () => "off",
+			getThinkingVisibility: () => "hidden",
+			getThinkingScopeForControl: () => "session",
+			setThinkingLevelForControl: async (_level: unknown, global: boolean) => {
+				reasoningLevelCalls.push({ sessionId: activeSessionId ?? "missing", global });
+			},
+			setThinkingVisibilityForControl: async (_visibility: unknown, global: boolean) => {
+				visibilityCalls.push({ sessionId: activeSessionId ?? "missing", global });
+			},
+			sendUserMessage: () => {
+				userMessageSessions.push(activeSessionId ?? "missing");
+			},
+		});
+		const { frames, ws, token } = await startAndConnectWithSocket(harness);
+		const idA = harness.sid;
+		const targetSessionFile = harness.previousSessionFile(`resumed-${idA}`);
+		const firstAttemptId = "same-target-resume-attempt-1";
+		const secondAttemptId = "same-target-resume-attempt-2";
+		activeSessionId = idA;
+
+		await harness.handlers.get("session_before_switch")!(
+			{
+				type: "session_before_switch",
+				reason: "resume",
+				targetSessionFile,
+				switchAttemptId: firstAttemptId,
+			},
+			harness.ctx,
+		);
+		await harness.handlers.get("session_before_switch")!(
+			{
+				type: "session_before_switch",
+				reason: "resume",
+				targetSessionFile,
+				switchAttemptId: secondAttemptId,
+			},
+			harness.ctx,
+		);
+
+		// The first rollback targets the same file but was superseded by attempt two.
+		await harness.handlers.get("session_switch_rollback")!(
+			{
+				type: "session_switch_rollback",
+				reason: "resume",
+				switchAttemptId: firstAttemptId,
+				outcome: "cancelled",
+				targetSessionFile,
+				previousSessionFile: undefined,
+				previousSessionId: idA,
+			},
+			harness.ctx,
+		);
+
+		const staleFrameStart = frames.length;
+		ws.send(
+			JSON.stringify({
+				type: "user_message",
+				sessionId: idA,
+				token,
+				updateId: 2001,
+				text: "stale after superseded rollback",
+			}),
+		);
+		ws.send(
+			JSON.stringify({
+				type: "config_command",
+				sessionId: idA,
+				token,
+				verbosity: "lean",
+				redact: true,
+			}),
+		);
+		sendReasoningVisibilityControl(ws, idA, token, "superseded-rollback-control");
+		ws.send(
+			JSON.stringify({
+				type: "control_command",
+				sessionId: idA,
+				token,
+				requestId: "superseded-rollback-global-reasoning",
+				command: { name: "reasoning", action: "set", level: "high", global: true },
+			}),
+		);
+		const staleRequestIds = ["superseded-rollback-control", "superseded-rollback-global-reasoning"];
+		await waitFor(
+			() =>
+				staleRequestIds.every(requestId =>
+					frames.some(frame => frame.type === "control_command_result" && frame.requestId === requestId),
+				),
+			4000,
+			"superseded rollback stale controls",
+		);
+		expect(userMessageSessions).toEqual([]);
+		expect(visibilityCalls).toEqual([]);
+		expect(reasoningLevelCalls).toEqual([]);
+		expect(
+			frames
+				.slice(staleFrameStart)
+				.some(frame => frame.type === "config_update" && (frame.verbosity === "lean" || frame.redact === true)),
+		).toBe(false);
+		for (const requestId of staleRequestIds) {
+			expect(
+				frames.find(frame => frame.type === "control_command_result" && frame.requestId === requestId),
+			).toMatchObject({
+				status: "error",
+				message: "Button is stale. Run /model again.",
+			});
+		}
+
+		await harness.handlers.get("session_switch_rollback")!(
+			{
+				type: "session_switch_rollback",
+				reason: "resume",
+				switchAttemptId: secondAttemptId,
+				outcome: "cancelled",
+				targetSessionFile,
+				previousSessionFile: undefined,
+				previousSessionId: idA,
+			},
+			harness.ctx,
+		);
+
+		ws.send(
+			JSON.stringify({
+				type: "user_message",
+				sessionId: idA,
+				token,
+				updateId: 2002,
+				text: "accepted after current rollback",
+			}),
+		);
+		ws.send(
+			JSON.stringify({
+				type: "config_command",
+				sessionId: idA,
+				token,
+				verbosity: "lean",
+				redact: true,
+			}),
+		);
+		sendReasoningVisibilityControl(ws, idA, token, "current-rollback-control");
+		ws.send(
+			JSON.stringify({
+				type: "control_command",
+				sessionId: idA,
+				token,
+				requestId: "current-rollback-global-reasoning",
+				command: { name: "reasoning", action: "set", level: "high", global: true },
+			}),
+		);
+		const restoredRequestIds = ["current-rollback-control", "current-rollback-global-reasoning"];
+		await waitFor(
+			() =>
+				restoredRequestIds.every(requestId =>
+					frames.some(frame => frame.type === "control_command_result" && frame.requestId === requestId),
+				),
+			4000,
+			"current rollback restored controls",
+		);
+		await waitFor(
+			() =>
+				userMessageSessions.length === 1 &&
+				frames.some(frame => frame.type === "config_update" && frame.verbosity === "lean" && frame.redact === true),
+			4000,
+			"current rollback restored user and config ingress",
+		);
+		expect(userMessageSessions).toEqual([idA]);
+		expect(visibilityCalls).toEqual([{ sessionId: idA, global: false }]);
+		expect(reasoningLevelCalls).toEqual([{ sessionId: idA, global: true }]);
+		for (const requestId of restoredRequestIds) {
+			expect(
+				frames.find(frame => frame.type === "control_command_result" && frame.requestId === requestId),
+			).toMatchObject({
+				status: "ok",
+			});
+		}
 	});
 }, 30000);
 
@@ -902,7 +1147,7 @@ test("successful resume never re-enables the stopped fenced runtime", async () =
 		const targetSessionFile = harness.previousSessionFile(idB);
 
 		await harness.handlers.get("session_before_switch")!(
-			{ type: "session_before_switch", reason: "resume", targetSessionFile },
+			{ type: "session_before_switch", reason: "resume", targetSessionFile, switchAttemptId: "resume-committed" },
 			harness.ctx,
 		);
 		sendReasoningVisibilityControl(wsA, idA, tokenA, "successful-resume-fenced");
@@ -920,7 +1165,12 @@ test("successful resume never re-enables the stopped fenced runtime", async () =
 		activeSessionId = idB;
 		harness.name = "Resumed Session";
 		await harness.handlers.get("session_switch")!(
-			{ type: "session_switch", reason: "resume", previousSessionFile: harness.previousSessionFile(idA) },
+			{
+				type: "session_switch",
+				reason: "resume",
+				previousSessionFile: harness.previousSessionFile(idA),
+				previousSessionId: idA,
+			},
 			harness.ctx,
 		);
 		await waitFor(() => fs.existsSync(harness.endpoint(idB)), 4000, "resumed endpoint file");
@@ -931,6 +1181,7 @@ test("successful resume never re-enables the stopped fenced runtime", async () =
 			{
 				type: "session_switch_rollback",
 				reason: "resume",
+				switchAttemptId: "resume-committed",
 				outcome: "error",
 				targetSessionFile,
 				previousSessionFile: harness.previousSessionFile(idA),
