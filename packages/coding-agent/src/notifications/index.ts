@@ -1056,6 +1056,11 @@ function sessionIdFromFile(file: string | undefined): string | undefined {
 export function createNotificationsExtension(api: ExtensionAPI, options: { settings?: Settings } = {}): void {
 	const runtimes = new Map<string, SessionRuntime>();
 	const disabledSessions = new Set<string>();
+	// A resume fence is owned by the exact runtime it disabled. Rollback only
+	// restores that runtime after the session manager has retained/restored its
+	// original logical session.
+	const resumeFences = new Map<SessionRuntime, { sessionId: string; targetSessionFile: string }>();
+
 	const sessionId = (ctx: ExtensionContext): string => ctx.sessionManager.getSessionId();
 	const sleep = (ms: number): Promise<void> => new Promise(resolve => setTimeout(resolve, ms));
 	const isCurrentControlRuntime = (runtime: SessionRuntime, ctx: ExtensionContext): boolean =>
@@ -1067,6 +1072,7 @@ export function createNotificationsExtension(api: ExtensionAPI, options: { setti
 		const rt = runtimes.get(id);
 		if (!rt) return false;
 		rt.acceptingInbound = false;
+		resumeFences.delete(rt);
 
 		runtimes.delete(id);
 		try {
@@ -1664,15 +1670,31 @@ export function createNotificationsExtension(api: ExtensionAPI, options: { setti
 
 	// Resume replaces the current session after aborting and flushing it. Fence
 	// controls before that asynchronous work so an already-dispatched mutator
-	// settles against the current session rather than the restored one.
+	// settles against the current session rather than the restored one. The fence
+	// is transactional: a cancelled or failed resume reopens only this exact
+	// runtime after AgentSession has retained or restored its original session.
 	api.on("session_before_switch", async (event, ctx) => {
-		if (event.reason !== "resume") return;
+		if (event.reason !== "resume" || !event.targetSessionFile) return;
 		const id = sessionId(ctx);
 		if (sessionIdFromFile(event.targetSessionFile) === id) return;
 		const rt = runtimes.get(id);
 		if (!rt) return;
+		resumeFences.set(rt, { sessionId: id, targetSessionFile: event.targetSessionFile });
 		rt.acceptingInbound = false;
 		await Promise.allSettled([...rt.activeControlTasks]);
+	});
+
+	api.on("session_switch_rollback", (event, ctx) => {
+		if (event.reason !== "resume" || (event.outcome !== "cancelled" && event.outcome !== "error")) return;
+		const id = sessionId(ctx);
+		const previousId = sessionIdFromFile(event.previousSessionFile);
+		if (!previousId || previousId !== id || sessionIdFromFile(event.targetSessionFile) === id) return;
+		const rt = runtimes.get(id);
+		if (!rt) return;
+		const fence = resumeFences.get(rt);
+		if (!fence || fence.sessionId !== id || fence.targetSessionFile !== event.targetSessionFile) return;
+		resumeFences.delete(rt);
+		rt.acceptingInbound = true;
 	});
 
 	// A session id change within the same process needs reason-aware handling.
@@ -1701,6 +1723,7 @@ export function createNotificationsExtension(api: ExtensionAPI, options: { setti
 		if (disabledSessions.delete(prevId)) disabledSessions.add(newId);
 		const rt = runtimes.get(prevId);
 		if (!rt || runtimes.has(newId)) return;
+		resumeFences.delete(rt);
 		runtimes.delete(prevId);
 		runtimes.set(newId, rt);
 		rt.sessionId = newId;

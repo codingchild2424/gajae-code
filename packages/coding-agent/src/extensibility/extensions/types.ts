@@ -73,6 +73,7 @@ import type {
 	SessionShutdownEvent,
 	SessionStartEvent,
 	SessionSwitchEvent,
+	SessionSwitchRollbackEvent,
 	SessionTreeEvent,
 	TodoReminderEvent,
 	ToolCallEventResult,
@@ -480,6 +481,7 @@ export type {
 	SessionShutdownEvent,
 	SessionStartEvent,
 	SessionSwitchEvent,
+	SessionSwitchRollbackEvent,
 	SessionTreeEvent,
 	TreePreparation,
 } from "../shared-events";
@@ -917,6 +919,7 @@ export interface ExtensionAPI {
 		handler: ExtensionHandler<SessionBeforeSwitchEvent, SessionBeforeSwitchResult>,
 	): void;
 	on(event: "session_switch", handler: ExtensionHandler<SessionSwitchEvent>): void;
+	on(event: "session_switch_rollback", handler: ExtensionHandler<SessionSwitchRollbackEvent>): void;
 	on(
 		event: "session_before_branch",
 		handler: ExtensionHandler<SessionBeforeBranchEvent, SessionBeforeBranchResult>,

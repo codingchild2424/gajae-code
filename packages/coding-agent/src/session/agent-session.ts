@@ -11294,6 +11294,29 @@ export class AgentSession {
 		await this.switchSession(sessionFile);
 	}
 
+	async #emitSessionSwitchRollback(
+		outcome: "cancelled" | "error",
+		targetSessionFile: string,
+		previousSessionFile: string | undefined,
+	): Promise<void> {
+		try {
+			await this.#extensionRunner?.emit({
+				type: "session_switch_rollback",
+				reason: "resume",
+				targetSessionFile,
+				outcome,
+				previousSessionFile,
+			});
+		} catch (emitError) {
+			logger.warn("Failed to emit session switch rollback event", {
+				outcome,
+				targetSessionFile,
+				previousSessionFile,
+				error: String(emitError),
+			});
+		}
+	}
+
 	/**
 	 * Switch to a different session file.
 	 * Aborts current operation, loads messages, restores model/thinking.
@@ -11317,6 +11340,7 @@ export class AgentSession {
 			})) as SessionBeforeSwitchResult | undefined;
 
 			if (result?.cancel) {
+				await this.#emitSessionSwitchRollback("cancelled", sessionPath, previousSessionFile);
 				return false;
 			}
 		}
@@ -11485,6 +11509,7 @@ export class AgentSession {
 			this.agent.serviceTier = previousServiceTier;
 			this.#syncTodoPhasesFromBranch();
 			this.#reconnectToAgent();
+			await this.#emitSessionSwitchRollback("error", sessionPath, previousSessionFile);
 			if (restoreMcpError) {
 				throw restoreMcpError;
 			}

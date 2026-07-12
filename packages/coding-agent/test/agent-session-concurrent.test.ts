@@ -349,6 +349,8 @@ describe("AgentSession concurrent prompt guard", () => {
 		const targetSessionFile = targetSessionManager.getSessionFile();
 		await targetSessionManager.close();
 		if (!targetSessionFile) throw new Error("Expected target session file");
+		const previousSessionFile = currentSessionManager.getSessionFile();
+		if (!previousSessionFile) throw new Error("Expected current session file");
 
 		const settings = Settings.isolated();
 		const authStorage = await AuthStorage.create(path.join(tempDir, "testauth-switch-hook.db"));
@@ -379,6 +381,127 @@ describe("AgentSession concurrent prompt guard", () => {
 
 		expect(session.getQueuedMessages().steering).toEqual(["queued by switch hook"]);
 		expect(agent.snapshotSteering()).toHaveLength(1);
+		expect(extensionRunner.emit).toHaveBeenCalledTimes(1);
+		expect(extensionRunner.emit).toHaveBeenCalledWith({
+			type: "session_switch",
+			reason: "resume",
+			previousSessionFile,
+		});
+	});
+
+	it("emits session_switch_rollback when a resume switch is cancelled", async () => {
+		const model = getBundledModel("anthropic", "claude-sonnet-4-5")!;
+		const agent = new Agent({
+			getApiKey: () => "test-key",
+			initialState: { model, systemPrompt: ["Test"], tools: [] },
+		});
+		const currentSessionManager = SessionManager.create(tempDir, tempDir);
+		await currentSessionManager.flush();
+		const previousSessionFile = currentSessionManager.getSessionFile();
+		if (!previousSessionFile) throw new Error("Expected current session file");
+		const targetSessionFile = path.join(tempDir, "cancelled-target.jsonl");
+		const emittedEvents: Array<Record<string, unknown>> = [];
+		const extensionRunner = {
+			hasHandlers: vi.fn((eventType: string) => eventType === "session_before_switch"),
+			emit: vi.fn(async (event: { type: string }) => {
+				emittedEvents.push(event);
+				if (event.type === "session_before_switch") return { cancel: true };
+			}),
+		} as unknown as ExtensionRunner;
+		const authStorage = await AuthStorage.create(path.join(tempDir, "testauth-switch-cancelled.db"));
+		authStorages.push(authStorage);
+		authStorage.setRuntimeApiKey("anthropic", "test-key");
+		session = new AgentSession({
+			agent,
+			sessionManager: currentSessionManager,
+			settings: Settings.isolated(),
+			modelRegistry: new ModelRegistry(authStorage, path.join(tempDir, "models-switch-cancelled.yml")),
+			extensionRunner,
+		});
+
+		expect(await session.switchSession(targetSessionFile)).toBe(false);
+		expect(session.sessionFile).toBe(previousSessionFile);
+		expect(emittedEvents).toEqual([
+			{ type: "session_before_switch", reason: "resume", targetSessionFile },
+			{
+				type: "session_switch_rollback",
+				reason: "resume",
+				targetSessionFile,
+				outcome: "cancelled",
+				previousSessionFile,
+			},
+		]);
+	});
+
+	it("emits session_switch_rollback after restoring the current session from a target load error", async () => {
+		const model = getBundledModel("anthropic", "claude-sonnet-4-5")!;
+		const originalTimestamp = Date.now();
+		const agent = new Agent({
+			getApiKey: () => "test-key",
+			initialState: {
+				model,
+				systemPrompt: ["Test"],
+				tools: [],
+				messages: [{ role: "user", content: "current session", timestamp: originalTimestamp }],
+			},
+		});
+		const currentSessionManager = SessionManager.create(tempDir, tempDir);
+		currentSessionManager.appendMessage({ role: "user", content: "current session", timestamp: originalTimestamp });
+		await currentSessionManager.flush();
+		const previousSessionFile = currentSessionManager.getSessionFile();
+		if (!previousSessionFile) throw new Error("Expected current session file");
+		const targetSessionManager = SessionManager.create(tempDir, tempDir);
+		targetSessionManager.appendMessage({ role: "user", content: "target session", timestamp: Date.now() });
+		await targetSessionManager.flush();
+		const targetSessionFile = targetSessionManager.getSessionFile();
+		await targetSessionManager.close();
+		if (!targetSessionFile) throw new Error("Expected target session file");
+		const emittedEvents: Array<Record<string, unknown>> = [];
+		const extensionRunner = {
+			hasHandlers: vi.fn((eventType: string) => eventType === "session_before_switch"),
+			emit: vi.fn(async (event: { type: string }) => {
+				emittedEvents.push(event);
+				if (event.type === "session_switch_rollback") throw new Error("rollback event failed");
+			}),
+		} as unknown as ExtensionRunner;
+		const authStorage = await AuthStorage.create(path.join(tempDir, "testauth-switch-error.db"));
+		authStorages.push(authStorage);
+		authStorage.setRuntimeApiKey("anthropic", "test-key");
+		session = new AgentSession({
+			agent,
+			sessionManager: currentSessionManager,
+			settings: Settings.isolated(),
+			modelRegistry: new ModelRegistry(authStorage, path.join(tempDir, "models-switch-error.yml")),
+			extensionRunner,
+		});
+		const targetLoadError = new Error("target load failed");
+		const setSessionFile = currentSessionManager.setSessionFile.bind(currentSessionManager);
+		vi.spyOn(currentSessionManager, "setSessionFile").mockImplementation(async sessionFile => {
+			await setSessionFile(sessionFile);
+			throw targetLoadError;
+		});
+
+		let caughtError: unknown;
+		try {
+			await session.switchSession(targetSessionFile);
+		} catch (error) {
+			caughtError = error;
+		}
+
+		expect(caughtError).toBe(targetLoadError);
+		expect(session.sessionFile).toBe(previousSessionFile);
+		expect(session.messages).toHaveLength(1);
+		expect(session.messages[0]).toMatchObject({ role: "user", content: "current session" });
+		expect(emittedEvents).toEqual([
+			{ type: "session_before_switch", reason: "resume", targetSessionFile },
+			{
+				type: "session_switch_rollback",
+				reason: "resume",
+				targetSessionFile,
+				outcome: "error",
+				previousSessionFile,
+			},
+		]);
 	});
 
 	// Regression: a subscriber that fires the next prompt synchronously from the

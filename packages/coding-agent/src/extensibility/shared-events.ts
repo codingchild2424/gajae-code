@@ -47,6 +47,18 @@ export interface SessionSwitchEvent {
 	previousSessionFile: string | undefined;
 }
 
+/** Fired when a resume switch is rolled back after cancellation or an error */
+export interface SessionSwitchRollbackEvent {
+	type: "session_switch_rollback";
+	reason: "resume";
+	/** Session file that was not adopted */
+	targetSessionFile: string;
+	/** Final outcome of the switch attempt */
+	outcome: "cancelled" | "error";
+	/** Session file retained or restored after the unsuccessful switch */
+	previousSessionFile: string | undefined;
+}
+
 /** Fired before branching a session (can be cancelled) */
 export interface SessionBeforeBranchEvent {
 	type: "session_before_branch";
@@ -140,6 +152,7 @@ export type SessionEvent =
 	| SessionStartEvent
 	| SessionBeforeSwitchEvent
 	| SessionSwitchEvent
+	| SessionSwitchRollbackEvent
 	| SessionBeforeBranchEvent
 	| SessionBranchEvent
 	| SessionBeforeCompactEvent

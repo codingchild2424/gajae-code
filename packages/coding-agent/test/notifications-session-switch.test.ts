@@ -146,6 +146,25 @@ async function startAndConnect(harness: ReturnType<typeof createHarness>): Promi
 	return connectFrames(harness.endpoint());
 }
 
+async function startAndConnectWithSocket(harness: ReturnType<typeof createHarness>) {
+	await harness.handlers.get("session_start")!({ type: "session_start" }, harness.ctx);
+	await waitFor(() => fs.existsSync(harness.endpoint()), 4000, "original endpoint file");
+	const connection = await connectFramesWithSocket(harness.endpoint());
+	return { ...connection, token: readEndpoint(harness.endpoint()).token };
+}
+
+function sendReasoningVisibilityControl(ws: WebSocket, sessionId: string, token: string, requestId: string): void {
+	ws.send(
+		JSON.stringify({
+			type: "control_command",
+			sessionId,
+			token,
+			requestId,
+			command: { name: "reasoning", action: "show" },
+		}),
+	);
+}
+
 test("session_switch reuses the existing topic instead of spawning a new session", async () => {
 	const prevEnv = process.env.GJC_NOTIFICATIONS;
 	process.env.GJC_NOTIFICATIONS = "1";
@@ -535,5 +554,195 @@ test("resume fences in-flight controls before adoption and rejects handoff/close
 				message: "Button is stale. Run /model again.",
 			});
 		}
+	});
+}, 30000);
+
+test("resume rollback after a later handler cancellation restores controls on the fenced runtime", async () => {
+	await withNotifications(async () => {
+		const visibilitySessions: string[] = [];
+		let activeSessionId: string | undefined;
+
+		const harness = createHarness("gjc-notif-resume-rollback-cancel-", "Original", {
+			getThinkingLevel: () => "off",
+			getThinkingVisibility: () => "hidden",
+			getThinkingScopeForControl: () => "session",
+			setThinkingVisibilityForControl: async () => {
+				visibilitySessions.push(activeSessionId ?? "missing");
+			},
+		});
+		const { frames, ws, token } = await startAndConnectWithSocket(harness);
+		const idA = harness.sid;
+		activeSessionId = idA;
+
+		const idB = `resumed-${idA}`;
+		const targetSessionFile = harness.previousSessionFile(idB);
+
+		await harness.handlers.get("session_before_switch")!(
+			{ type: "session_before_switch", reason: "resume", targetSessionFile },
+			harness.ctx,
+		);
+		sendReasoningVisibilityControl(ws, idA, token, "cancelled-resume-fenced");
+		await waitFor(
+			() =>
+				frames.some(
+					frame => frame.type === "control_command_result" && frame.requestId === "cancelled-resume-fenced",
+				),
+			4000,
+			"fenced control result",
+		);
+		expect(frames.find(frame => frame.requestId === "cancelled-resume-fenced")).toMatchObject({
+			status: "error",
+			message: "Button is stale. Run /model again.",
+		});
+
+		// AgentSession emits this after a later session_before_switch handler cancels.
+		await harness.handlers.get("session_switch_rollback")!(
+			{
+				type: "session_switch_rollback",
+				reason: "resume",
+				outcome: "cancelled",
+				targetSessionFile,
+				previousSessionFile: harness.previousSessionFile(idA),
+			},
+			harness.ctx,
+		);
+		sendReasoningVisibilityControl(ws, idA, token, "cancelled-resume-restored");
+		await waitFor(
+			() =>
+				frames.some(
+					frame => frame.type === "control_command_result" && frame.requestId === "cancelled-resume-restored",
+				),
+			4000,
+			"restored control result",
+		);
+		expect(frames.find(frame => frame.requestId === "cancelled-resume-restored")).toMatchObject({ status: "ok" });
+		expect(visibilitySessions).toEqual([idA]);
+	});
+}, 30000);
+
+test("resume rollback after target load failure restores controls only after A is current again", async () => {
+	await withNotifications(async () => {
+		const visibilitySessions: string[] = [];
+		let activeSessionId: string | undefined;
+
+		const harness = createHarness("gjc-notif-resume-rollback-error-", "Original", {
+			getThinkingLevel: () => "off",
+			getThinkingVisibility: () => "hidden",
+			getThinkingScopeForControl: () => "session",
+			setThinkingVisibilityForControl: async () => {
+				visibilitySessions.push(activeSessionId ?? "missing");
+			},
+		});
+		const { frames, ws, token } = await startAndConnectWithSocket(harness);
+		const idA = harness.sid;
+		activeSessionId = idA;
+
+		const idB = `resumed-${idA}`;
+		const targetSessionFile = harness.previousSessionFile(idB);
+
+		await harness.handlers.get("session_before_switch")!(
+			{ type: "session_before_switch", reason: "resume", targetSessionFile },
+			harness.ctx,
+		);
+		// Model target adoption, then AgentSession's catch-path state restoration.
+		harness.sid = idB;
+		activeSessionId = idB;
+
+		harness.sid = idA;
+		activeSessionId = idA;
+
+		await harness.handlers.get("session_switch_rollback")!(
+			{
+				type: "session_switch_rollback",
+				reason: "resume",
+				outcome: "error",
+				targetSessionFile,
+				previousSessionFile: harness.previousSessionFile(idA),
+			},
+			harness.ctx,
+		);
+		sendReasoningVisibilityControl(ws, idA, token, "error-resume-restored");
+		await waitFor(
+			() =>
+				frames.some(
+					frame => frame.type === "control_command_result" && frame.requestId === "error-resume-restored",
+				),
+			4000,
+			"rollback-error restored control result",
+		);
+		expect(frames.find(frame => frame.requestId === "error-resume-restored")).toMatchObject({ status: "ok" });
+		expect(visibilitySessions).toEqual([idA]);
+	});
+}, 30000);
+
+test("successful resume never re-enables the stopped fenced runtime", async () => {
+	await withNotifications(async () => {
+		const visibilitySessions: string[] = [];
+		let activeSessionId: string | undefined;
+
+		const harness = createHarness("gjc-notif-resume-commit-", "Original", {
+			getThinkingLevel: () => "off",
+			getThinkingVisibility: () => "hidden",
+			getThinkingScopeForControl: () => "session",
+			setThinkingVisibilityForControl: async () => {
+				visibilitySessions.push(activeSessionId ?? "missing");
+			},
+		});
+		const { frames: framesA, ws: wsA, token: tokenA } = await startAndConnectWithSocket(harness);
+		const idA = harness.sid;
+		activeSessionId = idA;
+
+		const idB = `resumed-${idA}`;
+		const targetSessionFile = harness.previousSessionFile(idB);
+
+		await harness.handlers.get("session_before_switch")!(
+			{ type: "session_before_switch", reason: "resume", targetSessionFile },
+			harness.ctx,
+		);
+		sendReasoningVisibilityControl(wsA, idA, tokenA, "successful-resume-fenced");
+		await waitFor(
+			() =>
+				framesA.some(
+					frame => frame.type === "control_command_result" && frame.requestId === "successful-resume-fenced",
+				),
+			4000,
+			"successful-resume fenced control result",
+		);
+		expect(framesA.find(frame => frame.requestId === "successful-resume-fenced")).toMatchObject({ status: "error" });
+
+		harness.sid = idB;
+		activeSessionId = idB;
+		harness.name = "Resumed Session";
+		await harness.handlers.get("session_switch")!(
+			{ type: "session_switch", reason: "resume", previousSessionFile: harness.previousSessionFile(idA) },
+			harness.ctx,
+		);
+		await waitFor(() => fs.existsSync(harness.endpoint(idB)), 4000, "resumed endpoint file");
+		expect(fs.existsSync(harness.endpoint(idA))).toBe(false);
+
+		// A stale rollback after the committed stop/start cannot resurrect A.
+		await harness.handlers.get("session_switch_rollback")!(
+			{
+				type: "session_switch_rollback",
+				reason: "resume",
+				outcome: "error",
+				targetSessionFile,
+				previousSessionFile: harness.previousSessionFile(idA),
+			},
+			harness.ctx,
+		);
+		const { frames: framesB, ws: wsB } = await connectFramesWithSocket(harness.endpoint(idB));
+		const { token: tokenB } = readEndpoint(harness.endpoint(idB));
+		sendReasoningVisibilityControl(wsB, idB, tokenB, "successful-resume-b-control");
+		await waitFor(
+			() =>
+				framesB.some(
+					frame => frame.type === "control_command_result" && frame.requestId === "successful-resume-b-control",
+				),
+			4000,
+			"resumed session control result",
+		);
+		expect(framesB.find(frame => frame.requestId === "successful-resume-b-control")).toMatchObject({ status: "ok" });
+		expect(visibilitySessions).toEqual([idB]);
 	});
 }, 30000);
