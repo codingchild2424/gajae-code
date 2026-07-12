@@ -139,6 +139,7 @@ async function runHarness(
 				GJC_HARNESS_STATE_ROOT: root,
 				GJC_HARNESS_RPC_COMMAND: JSON.stringify(["bun", fakeRpc]),
 				GJC_TMUX_COMMAND: tmuxCommand,
+				GJC_PSMUX_DETECTION: "off",
 				...env,
 			},
 			stdout: "pipe",
@@ -424,13 +425,18 @@ describe("HarnessCommand tmux-resident owner startup", () => {
 		expect(await readFile(seam.log, "utf8")).toContain("kill-session -t '$1'");
 	});
 
-	it("preserves the direct detached-owner fallback when tmux is unavailable", async () => {
-		const result = await runHarness(path.join(root, "missing-tmux"));
-		const evidence = result.evidence as Record<string, unknown>;
+	it("rejects an unresolved detached-owner tmux command before creating harness state", async () => {
+		const result = await runHarness(path.join(root, "missing-tmux"), 1);
 
-		expect(evidence.ownerRuntime).toBe("detached");
-		expect(evidence.ownerFallbackReason).toBe("tmux-unavailable");
-		expect((result.state as Record<string, unknown>).ownerLive).toBe(true);
-		await expect(access(path.join(root, sessionId, "owner-lifecycle", "generation.json"))).rejects.toThrow();
+		expect(result).toMatchObject({
+			ok: false,
+			error: "harness_tmux_provider_ambiguous",
+			evidence: {
+				guidance:
+					"Set GJC_TMUX_COMMAND to a verified native tmux binary before starting or recovering a detached harness owner.",
+			},
+		});
+		expect(result.state).toBeUndefined();
+		await expect(access(path.join(root, "sessions", sessionId))).rejects.toThrow();
 	});
 });

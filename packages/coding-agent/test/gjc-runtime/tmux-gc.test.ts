@@ -1,9 +1,14 @@
-import { afterEach, describe, expect, it, spyOn, vi } from "bun:test";
+import { afterEach, beforeEach, describe, expect, it, spyOn, vi } from "bun:test";
 import * as fs from "node:fs/promises";
 import type { GcContext } from "@gajae-code/coding-agent/gjc-runtime/gc-runtime";
+import {
+	__setBinaryResolverForTests,
+	__setExecutableIdentityResolverForTests,
+	clearPsmuxDetectionCache,
+} from "@gajae-code/coding-agent/gjc-runtime/psmux-detect";
 import { tmuxSessionsGcAdapter } from "@gajae-code/coding-agent/gjc-runtime/tmux-gc";
 
-const env = { GJC_TMUX_COMMAND: "tmux-test" };
+const env = { GJC_TMUX_COMMAND: "tmux-test", GJC_PSMUX_DETECTION: "off" };
 const project = "/tmp/gjc-project";
 
 type SpawnSyncResult = Bun.SyncSubprocess<"pipe", "pipe">;
@@ -60,9 +65,18 @@ function sessionLine(overrides: {
 	].join("\t");
 }
 
+beforeEach(() => {
+	clearPsmuxDetectionCache();
+	__setBinaryResolverForTests(candidate => (candidate === env.GJC_TMUX_COMMAND ? "/fake/native/tmux-test" : null));
+	__setExecutableIdentityResolverForTests(path => (path === "/fake/native/tmux-test" ? "native:tmux-test" : null));
+});
+
 describe("tmux GC safety", () => {
 	afterEach(() => {
 		vi.restoreAllMocks();
+		clearPsmuxDetectionCache();
+		__setBinaryResolverForTests(null);
+		__setExecutableIdentityResolverForTests(null);
 	});
 
 	it("classifies attached/live tagged sessions with stale metadata as non-removable and does not prune", async () => {

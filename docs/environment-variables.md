@@ -233,46 +233,46 @@ providers:
 
 ### Interactive `--tmux` startup and scroll/mouse profile
 
-`gjc --tmux` launches the interactive TUI inside a fresh GJC-managed tmux session. Plain `gjc --tmux` does not auto-attach a scoped managed session from the same project/branch; use `gjc --tmux --continue` or `gjc session attach <session>` when you intend to continue existing tmux context. `gjc --tmux --resume` still reaches the inner GJC session resolver, so value-less resume shows the session picker and `--resume <id>` honors that target instead of reusing a branch tmux session. Older-version sessions are not auto-attached after upgrades. When GJC creates a session it applies a profile that is **scoped to the GJC session only** (it never runs `set -g` / global tmux options), including:
+`gjc --tmux` launches the interactive TUI inside a fresh GJC-managed **native tmux** session. Plain `gjc --tmux` does not auto-attach a scoped managed session from the same project/branch; use `gjc --tmux --continue` or `gjc session attach <session>` when you intend to continue existing tmux context. `gjc --tmux --resume` still reaches the inner GJC session resolver, so value-less resume shows the session picker and `--resume <id>` honors that target instead of reusing a branch tmux session. Older-version sessions are not auto-attached after upgrades.
+
+For a GJC-created native tmux session, GJC applies a profile that is **scoped to that session only** (it never runs `set -g` / global tmux options):
 
 - `mouse on` — enables mouse-wheel scrolling into tmux copy-mode (history/scrollback).
 - `set-clipboard on` and a readable copy-mode `mode-style`.
 - GJC ownership/identity tags (`@gjc-profile`, version, branch/project markers).
 
-This profile is applied on macOS, Linux, WSL (Linux), and native Windows when a compatible tmux provider is available. It is applied **only to sessions GJC itself creates**. If you start tmux yourself and then run `gjc` inside it, GJC leaves your tmux configuration untouched — add `set -g mouse on` to your own `~/.tmux.conf`, or relaunch with `gjc --tmux` to get the managed profile.
+This managed profile is available on macOS, Linux, and WSL (Linux) when GJC resolves native tmux. If you start tmux yourself and then run `gjc` inside it, GJC leaves your tmux configuration untouched — add `set -g mouse on` to your own `~/.tmux.conf`, or relaunch with `gjc --tmux` to get the managed profile. Native Windows psmux is subject to the separate fail-closed boundary below and never authorizes managed creation or profile mutation.
 
 | Variable | Behavior |
 | --- | --- |
-| `GJC_LAUNCH_POLICY` | Launch policy for `--tmux` startup: `tmux` (default) or `direct` (skip the tmux session) |
+| `GJC_LAUNCH_POLICY` | Launch policy for `--tmux` startup: `tmux` (default) or `direct` (skip the tmux session). |
 | `GJC_TMUX_SESSION` | Explicit tmux session name override for `--tmux` startup. Use a unique value (for example `GJC_TMUX_SESSION=gjc-fresh-$(date +%s) gjc --tmux`) to force a fresh named session. |
-| `GJC_TMUX_COMMAND` | tmux binary/name override for every GJC tmux flow (`GJC_TEAM_TMUX_COMMAND` is honored as a team-path alias). This is not a shell command line; include only the executable path/name, not flags. |
-| `GJC_TMUX_PROFILE` | Set `0`/`false`/`off` to apply only the required ownership tags and skip the scroll/mouse/clipboard profile |
-| `GJC_MOUSE` | Set `0`/`false`/`off` to skip `mouse on`, leaving wheel scrolling to the host terminal instead of tmux copy-mode |
-| `GJC_PSMUX_COMMAND` | Force the resolved multiplexer to be treated as psmux (skips the version-banner probe). Useful when the binary is a thin wrapper that does not advertise `psmux` in `-V` output. |
-| `GJC_PSMUX_DETECTION` | Set `0`/`false`/`off` to skip psmux detection entirely. GJC falls back to treating the resolved command as plain tmux. |
-| `GJC_PSMUX_FORCE_DETECT` | Set `1`/`true`/`on` to re-probe the multiplexer on every call instead of caching the per-process verdict. |
+| `GJC_TMUX_COMMAND` | tmux executable path/name override for every GJC tmux flow (`GJC_TEAM_TMUX_COMMAND` is honored as a team-path alias). This is a binary name/path, not a shell command line; do not include flags. |
+| `GJC_TMUX_PROFILE` | Set `0`/`false`/`off` to apply only the required ownership tags and skip the scroll/mouse/clipboard profile. |
+| `GJC_MOUSE` | Set `0`/`false`/`off` to skip `mouse on`, leaving wheel scrolling to the host terminal instead of tmux copy-mode. |
+| `GJC_PSMUX_COMMAND` | A psmux **binary-identity override**, not an unconditional force flag. The value must resolve and identify the same executable as the selected multiplexer; an unresolved or conflicting override is ambiguous and fails closed. Use it for a psmux wrapper whose banner lacks a unique psmux marker. |
+| `GJC_PSMUX_DETECTION` | Set `0`/`false`/`off` to disable psmux companion discovery. It does not silently classify a canonical `psmux`/`pmux` executable, a unique psmux banner, or a conflicting `GJC_PSMUX_COMMAND` as native tmux; those combinations are ambiguous and refuse. |
+| `GJC_PSMUX_FORCE_DETECT` | Set `1`/`true`/`on` to bypass the per-process resolver cache and re-evaluate the executable evidence on every call. |
 
-#### Windows psmux support
+#### Native Windows psmux resolver boundary
 
-On native Windows, [psmux](https://github.com/psmux/psmux) is the supported tmux-compatible multiplexer for `gjc --tmux`, `gjc session`, and `gjc team`. Psmux may be installed as `psmux.exe` or through its `tmux.exe` / `pmux.exe` aliases; the same guidance applies when `GJC_TMUX_COMMAND` is left at the default `tmux` but the executable on PATH is actually psmux.
+On native Windows, [psmux](https://github.com/psmux/psmux) may appear as `psmux.exe`, `pmux.exe`, or a `tmux.exe` alias. Those aliases can report the same generic `tmux 3.3.6` banner as a native tmux build, so GJC resolves the selected executable and canonical psmux companions to executable identities. The resolver returns exactly one of `psmux`, `native tmux`, or `ambiguous`; a banner alone is never enough to authorize a native-tmux path.
 
-Detection runs once per process: GJC walks `psmux`, then `pmux`, then `tmux` on Windows PATH, picks the first binary that resolves, and probes it with `<binary> -V`. The probe verdict is cached for the lifetime of the process. The cached verdict keys off the resolved binary path, so renaming or installing a different binary in the same PATH slot still gets re-probed on next launch.
+Ambiguous evidence—including an unresolved selected command, unavailable or conflicting executable identities, an unresolved/conflicting `GJC_PSMUX_COMMAND`, or psmux detection disabled while canonical psmux evidence remains—refuses GJC paths that need semantic interpretation or mutation. The diagnostic identifies the evidence conflict so the operator can correct `PATH` or select a verified binary with `GJC_TMUX_COMMAND`; it never downgrades ambiguity to native tmux.
 
-The probe matches the `psmux` and `pmux` substrings in the version banner. If psmux is installed under a custom wrapper that hides the version banner, set `GJC_PSMUX_COMMAND` to that wrapper path so the multiplexer is treated as psmux without a probe. To turn detection off entirely (for example to debug a non-psmux Windows tmux port), set `GJC_PSMUX_DETECTION=off`.
+A psmux verdict also fails closed for managed session creation: `gjc --tmux` does not create, tag, mutate, or attach a managed psmux session because psmux cannot supply the immutable owner identity that GJC lifecycle operations require, and the exact bare-name attach path has not yet passed the required final-artifact Windows canary. GJC preserves existing psmux sessions and refuses rather than risking a prefix-confusable target. Use WSL or verified native tmux for supported session attachment and lifecycle operations.
 
-Native Windows `gjc --tmux` builds a real PowerShell-encoded plan when psmux is on PATH: `pwsh -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -EncodedCommand ...` invokes gjc inside a psmux-managed session, the same ownership-tag (`@gjc-profile`) and project/branch/session-identity markers round-trip via `set-option` / `show-options` / `list-sessions -F`, and `gjc team` spawns worker panes via `split-window` against the same psmux session. Worker commands are emitted with PowerShell-safe `$env:VAR = 'value';` assignments so psmux's ConPTY panes inherit `GJC_TEAM_*` correctly.
-
-The `mouse`, `set-clipboard`, and `mode-style` UX profile options are filtered out of the emitted profile when the resolved multiplexer is psmux because psmux historically does not round-trip those keys; the `@gjc-profile` ownership tag and the branch / project / session identity markers are still emitted because those are the ones that gate `gjc session` and `gjc team`. If you want the full UX profile on Windows, set `GJC_TMUX_COMMAND=tmux` against a real tmux binary (via WSL or a separate install).
+Use WSL with Linux native tmux, or another verified native tmux installation, for supported managed creation, session lifecycle operations, and team workers. Linux fake executables can exercise resolver branches deterministically, but they are not evidence for native Windows behavior; release validation requires an owner-run Windows canary.
 
 #### Windows psmux namespace boundary
 
 psmux follows tmux-style server semantics: `new-session -c <path>`, `new-window -c <path>`, and GJC's `gjc --tmux` cwd only choose the start directory for the session/window/pane. They do **not** create a per-project server namespace. psmux server isolation uses the tmux-compatible global flag `-L <namespace>`.
 
-GJC does not currently expose a supported `GJC_TMUX_NAMESPACE` runtime knob or parse flags from `GJC_TMUX_COMMAND`. Do not set `GJC_TMUX_COMMAND="psmux -L my-project"`; GJC treats the value as one executable path/name. Runtime `-L` support requires a structured tmux command resolver so launch, `gjc session`, and `gjc team` all target the same namespace. Until that exists, manage psmux namespaces explicitly outside GJC (for example by starting `psmux -L <namespace>` yourself before `gjc --tmux` and letting GJC attach) and treat them as unsupported for GJC ownership-tag/team guarantees.
+GJC does not expose a supported `GJC_TMUX_NAMESPACE` runtime knob or parse flags from `GJC_TMUX_COMMAND`. Do not set `GJC_TMUX_COMMAND="psmux -L my-project"`; GJC treats the value as one executable path/name. psmux namespaces remain outside GJC's managed lifecycle boundary.
 
 #### WSL / Windows Terminal scrolling
 
-On WSL with Windows Terminal, scrolling behaves differently depending on whether tmux owns the mouse:
+On WSL with Windows Terminal, scrolling behaves differently depending on whether native tmux owns the mouse:
 
 - **With the GJC profile (default):** the mouse wheel enters tmux copy-mode and scrolls the pane's scrollback. Keyboard fallback: `Ctrl-b [` to enter copy-mode, then `PgUp`/arrows; `q` to exit.
 - **Without tmux mouse capture (`GJC_MOUSE=off`, or running outside `gjc --tmux`):** Windows Terminal handles the wheel and scrolls its own native scrollback.
@@ -281,14 +281,14 @@ If the wheel does not scroll inside `gjc --tmux` on WSL, confirm the session is 
 
 ### Team tmux backend, dry-run, and state paths
 
-`gjc team ...` starts tmux worker panes from the current tmux-backed leader session. Start that leader with `gjc --tmux` first; `gjc team` intentionally does not create or attach the leader session itself.
+`gjc team ...` starts tmux worker panes from the current **native tmux**-backed leader session. On native Windows, a psmux or ambiguous provider verdict refuses live team creation before it creates state, worktrees, or panes. Start a native tmux leader with `gjc --tmux` first; `gjc team` intentionally does not create or attach the leader session itself.
 
 `gjc team ... --dry-run --json` creates the same machine-readable state tree as a team launch without starting tmux panes. By default that state is written under `<cwd>/.gjc/state/team/<team>/`; treat it as ephemeral smoke-test/review state. Do not commit generated `.gjc/state/team` contents. Remove the generated team directory after a dry-run when the harness no longer needs it.
 
 | Variable | Behavior |
 | --- | --- |
 | `GJC_TEAM_STATE_ROOT` | Overrides the team state root (default `<cwd>/.gjc/state/team`) |
-| `GJC_TEAM_TMUX_COMMAND` | tmux binary/command override for team launch |
+| `GJC_TEAM_TMUX_COMMAND` | Team-path alias for a tmux executable path/name (no flags); live team creation requires a native-tmux resolver verdict. |
 | `GJC_TEAM_WORKER_COMMAND` | Worker GJC command override |
 | `GJC_TEAM_WORKER_CLI` | Team worker CLI selector; accepted values are `auto` or `gjc` |
 | `GJC_TEAM_WORKER_CLI_MAP` | Comma-separated worker CLI selector map; entries must be `auto` or `gjc` |

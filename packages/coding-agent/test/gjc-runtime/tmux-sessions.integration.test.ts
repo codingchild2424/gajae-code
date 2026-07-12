@@ -88,6 +88,7 @@ describe.skipIf(!isLinux || !tmux || !userScopeAvailable)("tmux exact owner clos
 		const env = {
 			...process.env,
 			GJC_TMUX_COMMAND: tmuxWrapper,
+			GJC_PSMUX_DETECTION: "off",
 			GJC_TEST_TMUX_SOCKET: socketName,
 			TMUX_TMPDIR: tmuxTmpDir,
 		};

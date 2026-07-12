@@ -139,12 +139,17 @@ Troubleshooting:
 - **`gjc.exe` exists but `gjc` is "not recognized".** The launcher is installed
   but not on `PATH`. Confirm `%USERPROFILE%\.bun\bin` is listed in
   `echo $env:Path`, then restart the terminal.
-- **`gjc --tmux` starts without a tmux-backed session.** Native Windows needs a
-  tmux-compatible executable on `PATH`. For GJC-managed session/team guarantees,
-  use WSL with real tmux, or another provider that round-trips tmux user options
-  such as `@gjc-profile`. Native psmux can provide `tmux`/`pmux`/`psmux`
-  commands, but that path is not fully supported for GJC ownership tags and team
-  guarantees yet; see `docs/environment-variables.md#interactive---tmux-startup-and-scrollmouse-profile`.
+- **`gjc --tmux` starts without a tmux-backed session.** On native Windows, GJC
+  resolves the selected multiplexer as native tmux, psmux, or ambiguous from
+  executable identity—not only its version banner, because psmux aliases and
+  native tmux can both report generic output such as `tmux 3.3.6`. Managed
+  creation is refused for psmux because it cannot provide immutable owner
+  identity, and ambiguous evidence refuses semantic or mutating paths with an
+  actionable diagnostic. Existing psmux attachment is also refused until its
+  exact read-only target proof passes the final-artifact owner-run Windows
+  canary. Use WSL with Linux native tmux, or another verified native tmux
+  installation, for managed `gjc --tmux`, `gjc session`, and `gjc team`; see
+  `docs/environment-variables.md#interactive---tmux-startup-and-scrollmouse-profile`.
 
 ## Quick start
 

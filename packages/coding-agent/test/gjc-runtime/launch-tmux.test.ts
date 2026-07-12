@@ -16,7 +16,10 @@ import {
 	type TmuxLaunchContext,
 	type TmuxSpawnOptions,
 } from "@gajae-code/coding-agent/gjc-runtime/launch-tmux";
-import { __setBinaryResolverForTests } from "@gajae-code/coding-agent/gjc-runtime/psmux-detect";
+import {
+	__setBinaryResolverForTests,
+	__setExecutableIdentityResolverForTests,
+} from "@gajae-code/coding-agent/gjc-runtime/psmux-detect";
 import { sessionRuntimeDir } from "@gajae-code/coding-agent/gjc-runtime/session-layout";
 import { persistCoordinatorRuntimeStateFromPostmortem } from "@gajae-code/coding-agent/gjc-runtime/session-state-sidecar";
 import {
@@ -471,7 +474,7 @@ describe("default GJC tmux launch", () => {
 		});
 
 		expect(plan).toBeDefined();
-		if (!plan) throw new Error("expected tmux plan");
+		if (plan?.kind !== "native-managed-create") throw new Error("expected native tmux plan");
 
 		expect(plan.sessionName.startsWith(GJC_TMUX_SESSION_PREFIX)).toBe(true);
 		expect(plan.tmuxCommand).toBe("tmux");
@@ -503,7 +506,7 @@ describe("default GJC tmux launch", () => {
 				existingBranchSessionName: null,
 			});
 			expect(plan).toBeDefined();
-			if (!plan) throw new Error("expected tmux plan");
+			if (plan?.kind !== "native-managed-create") throw new Error("expected native tmux plan");
 
 			const result = Bun.spawnSync(["/bin/sh", "-c", plan.innerCommand], {
 				cwd,
@@ -543,7 +546,7 @@ describe("default GJC tmux launch", () => {
 		});
 
 		expect(plan).toBeDefined();
-		if (!plan) throw new Error("expected tmux plan");
+		if (plan?.kind !== "native-managed-create") throw new Error("expected native tmux plan");
 		expect(plan.initialSize).toEqual({ columns: 178, rows: 35 });
 		expect(plan.newSessionArgs.slice(0, 10)).toEqual([
 			"new-session",
@@ -576,7 +579,7 @@ describe("default GJC tmux launch", () => {
 		});
 
 		expect(plan).toBeDefined();
-		if (!plan) throw new Error("expected tmux plan");
+		if (plan?.kind !== "native-managed-create") throw new Error("expected native tmux plan");
 		expect(plan.initialSize).toEqual({ columns: 178, rows: 34 });
 		expect(plan.newSessionArgs.slice(0, 10)).toEqual([
 			"new-session",
@@ -608,7 +611,7 @@ describe("default GJC tmux launch", () => {
 		});
 
 		expect(plan).toBeDefined();
-		if (!plan) throw new Error("expected tmux plan");
+		if (plan?.kind !== "native-managed-create") throw new Error("expected native tmux plan");
 		expect(plan.initialSize).toBeUndefined();
 		expect(plan.newSessionArgs).not.toContain("-x");
 		expect(plan.newSessionArgs).not.toContain("-y");
@@ -674,9 +677,10 @@ describe("default GJC tmux launch", () => {
 		expect(calls[setWindowSizeIndex]?.args).toEqual(["set-window-option", "-t", "$0:", "window-size", "latest"]);
 	});
 
-	it("refuses psmux before creating, resizing, or attaching a session", () => {
+	it("refuses managed psmux creation with zero tmux calls in a Linux-host fake-win32 transcript", () => {
 		__setBinaryResolverForTests(candidate => (candidate === "psmux" ? "/fake/psmux" : null));
 		const calls: Array<{ command: string; args: string[]; options: TmuxSpawnOptions }> = [];
+		const diagnostics: string[] = [];
 		try {
 			expect(() =>
 				launchDefaultTmuxIfNeeded({
@@ -691,18 +695,48 @@ describe("default GJC tmux launch", () => {
 					tmuxAvailable: true,
 					currentBranch: "feature/demo",
 					existingBranchSessionName: null,
+					diagnosticWriter: message => diagnostics.push(message),
 					spawnSync: (command, spawnArgs, options) => {
 						calls.push({ command, args: spawnArgs, options });
 						return { exitCode: 0, stdout: "" };
 					},
 				}),
 			).toThrow("gjc_tmux_owner_isolation_native_session_identity_unavailable");
-			expect(calls.filter(call => call.args[0] === "new-session")).toHaveLength(0);
-			expect(
-				calls.some(call =>
-					["resize-window", "attach-session", "set-option", "kill-session"].includes(call.args[0]),
-				),
-			).toBe(false);
+			expect(calls).toEqual([]);
+			expect(diagnostics).toEqual([
+				"psmux cannot provide immutable owner identity; refusing managed session creation.\n",
+			]);
+		} finally {
+			__setBinaryResolverForTests(null);
+		}
+	});
+	it("fails closed on ambiguous provider resolution with zero tmux calls in a Linux-host fake-win32 transcript", () => {
+		__setBinaryResolverForTests(() => null);
+		const calls: string[][] = [];
+		const diagnostics: string[] = [];
+		try {
+			const handled = launchDefaultTmuxIfNeeded({
+				parsed: args({ messages: ["hello world"], tmux: true }),
+				rawArgs: ["--tmux", "hello world"],
+				cwd: "/repo",
+				env: { GJC_TMUX_COMMAND: "missing-tmux" },
+				argv: ["bun", "packages/coding-agent/src/cli.ts"],
+				execPath: "/bin/bun",
+				platform: "win32",
+				tty: interactiveTty,
+				tmuxAvailable: true,
+				currentBranch: "feature/demo",
+				diagnosticWriter: message => diagnostics.push(message),
+				spawnSync: (_command, spawnArgs) => {
+					calls.push(spawnArgs);
+					return { exitCode: 0 };
+				},
+			});
+			expect(handled).toBe(true);
+			expect(calls).toEqual([]);
+			expect(diagnostics).toHaveLength(1);
+			expect(diagnostics[0]).toContain("cannot safely select a tmux provider (selected_command_unresolved)");
+			expect(diagnostics[0]?.length).toBeLessThan(420);
 		} finally {
 			__setBinaryResolverForTests(null);
 		}
@@ -746,26 +780,33 @@ describe("default GJC tmux launch", () => {
 		}
 	});
 
-	it("plans native Windows --tmux launches when tmux is available", () => {
-		// The historical direct-launch fallback only fires when no tmux binary
-		// resolves on PATH. When psmux / tmux is available,
-		// buildDefaultTmuxLaunchPlan returns a plan that bootstraps gjc through
-		// PowerShell. Set tmuxAvailable: true here to mirror a host with psmux.
-		const plan = buildDefaultTmuxLaunchPlan({
-			parsed: args({ messages: ["hello world"], tmux: true }),
-			rawArgs: ["--tmux", "hello world"],
-			cwd: "C:\\repo",
-			env: {},
-			argv: ["C:\\Program Files\\GJC\\gjc.exe"],
-			execPath: "C:\\Program Files\\GJC\\gjc.exe",
-			platform: "win32",
-			tty: interactiveTty,
-			tmuxAvailable: true,
-			currentBranch: "",
-			existingBranchSessionName: null,
-		});
-
-		expect(plan).toBeDefined();
+	it("plans generic native tmux on Windows from Linux-host fake-win32 resolver evidence", () => {
+		__setBinaryResolverForTests(candidate => (candidate === "tmux" ? "/fake/tmux.exe" : null));
+		__setExecutableIdentityResolverForTests(resolvedPath =>
+			resolvedPath === "/fake/tmux.exe" ? "native-tmux" : null,
+		);
+		try {
+			const plan = buildDefaultTmuxLaunchPlan({
+				parsed: args({ messages: ["hello world"], tmux: true }),
+				rawArgs: ["--tmux", "hello world"],
+				cwd: "C:\\repo",
+				env: {},
+				argv: ["C:\\Program Files\\GJC\\gjc.exe"],
+				execPath: "C:\\Program Files\\GJC\\gjc.exe",
+				platform: "win32",
+				tty: interactiveTty,
+				tmuxAvailable: true,
+				currentBranch: "",
+				existingBranchSessionName: null,
+			});
+			expect(plan?.kind).toBe("native-managed-create");
+			if (plan?.kind !== "native-managed-create") throw new Error("expected native tmux plan");
+			expect(plan.newSessionArgs).toContain("-P");
+			expect(plan.newSessionArgs).toContain("#{session_id}");
+		} finally {
+			__setExecutableIdentityResolverForTests(null);
+			__setBinaryResolverForTests(null);
+		}
 	});
 
 	it("uses a host command for compiled Bun virtual entrypoints", () => {
@@ -784,7 +825,7 @@ describe("default GJC tmux launch", () => {
 		});
 
 		expect(plan).toBeDefined();
-		if (!plan) throw new Error("expected tmux plan");
+		if (plan?.kind !== "native-managed-create") throw new Error("expected native tmux plan");
 
 		expect(plan.innerCommand).not.toContain("$bunfs");
 		expect(plan.innerCommand).toContain(`${GJC_TMUX_LAUNCHED_ENV}=1`);
@@ -862,29 +903,31 @@ describe("default GJC tmux launch", () => {
 		expect(calls.at(-1)?.args).toEqual(["attach-session", "-t", "=gajae_code_feature"]);
 	});
 
-	it("refuses psmux before existing-session attach", () => {
+	it("refuses an explicitly selected psmux session until a final-artifact Windows canary proves exact attach", () => {
 		__setBinaryResolverForTests(candidate => (candidate === "psmux" ? "/fake/psmux" : null));
-		const calls: { command: string; args: string[]; options: TmuxSpawnOptions }[] = [];
+		const calls: string[][] = [];
 		const diagnostics: string[] = [];
 		try {
 			expect(() =>
 				launchDefaultTmuxIfNeeded({
-					parsed: args({ messages: ["hello world"], tmux: true, continue: true }),
-					rawArgs: ["--tmux", "--continue", "hello world"],
+					parsed: args({ messages: ["hello world"], tmux: true }),
+					rawArgs: ["--tmux", "hello world"],
 					cwd: "/repo",
-					env: { GJC_TMUX_COMMAND: "psmux", GJC_PSMUX_COMMAND: "psmux" },
+					env: {
+						GJC_TMUX_COMMAND: "psmux",
+						GJC_PSMUX_COMMAND: "psmux",
+						GJC_TMUX_SESSION: "gajae_code_feature",
+					},
 					argv: ["bun", "packages/coding-agent/src/cli.ts"],
 					execPath: "/bin/bun",
 					platform: "win32",
 					tty: interactiveTty,
 					tmuxAvailable: true,
-					worktreeBranch: "feature/demo",
-					existingBranchSessionName: "gajae_code_feature",
-					diagnosticWriter: message => diagnostics.push(message),
-					spawnSync: (command, spawnArgs, options) => {
-						calls.push({ command, args: spawnArgs, options });
-						return { exitCode: 0, stdout: NATIVE_SESSION_ID };
+					spawnSync: (_command, spawnArgs) => {
+						calls.push(spawnArgs);
+						return { exitCode: 0 };
 					},
+					diagnosticWriter: message => diagnostics.push(message),
 				}),
 			).toThrow("gjc_tmux_owner_isolation_native_session_identity_unavailable");
 			expect(calls).toEqual([]);
@@ -936,6 +979,8 @@ describe("default GJC tmux launch", () => {
 			worktreeBranch: "feature/demo",
 			existingBranchSessionName: "gajae_code_feature",
 		});
+
+		if (plan?.kind !== "native-managed-create") throw new Error("expected native tmux plan");
 
 		expect(plan?.attachSessionName).toBeUndefined();
 		expect(plan?.innerCommand).toContain("--resume");
@@ -991,6 +1036,8 @@ describe("default GJC tmux launch", () => {
 			existingBranchSessionName: null,
 		});
 
+		if (plan?.kind !== "native-managed-create") throw new Error("expected native tmux plan");
+
 		expect(plan?.attachSessionName).toBeUndefined();
 		expect(plan?.branch).toBe("feature/demo");
 		expect(plan?.project).toBe("/repo-b");
@@ -1012,6 +1059,8 @@ describe("default GJC tmux launch", () => {
 			tmuxAvailable: true,
 			currentBranch: "",
 		});
+
+		if (plan?.kind !== "native-managed-create") throw new Error("expected native tmux plan");
 
 		expect(plan?.sessionName).toBe("custom-gjc");
 		expect(plan?.attachSessionName).toBe("custom-gjc");
@@ -1063,6 +1112,8 @@ describe("default GJC tmux launch", () => {
 			project: "/repo",
 		});
 
+		if (plan?.kind !== "native-managed-create") throw new Error("expected native tmux plan");
+
 		expect(plan?.attachSessionName).toBeUndefined();
 		expect(plan?.newSessionArgs.slice(0, 2)).toEqual(["new-session", "-d"]);
 	});
@@ -1088,6 +1139,8 @@ describe("default GJC tmux launch", () => {
 			project: "/repo",
 		});
 
+		if (plan?.kind !== "native-managed-create") throw new Error("expected native tmux plan");
+
 		expect(plan?.attachSessionName).toBeUndefined();
 	});
 
@@ -1112,6 +1165,8 @@ describe("default GJC tmux launch", () => {
 			project: "/repo",
 		});
 
+		if (plan?.kind !== "native-managed-create") throw new Error("expected native tmux plan");
+
 		expect(plan?.attachSessionName).toBe("current-gjc");
 	});
 
@@ -1131,6 +1186,7 @@ describe("default GJC tmux launch", () => {
 			existingBranchSessionName: null,
 		});
 
+		if (plan?.kind !== "native-managed-create") throw new Error("expected native tmux plan");
 		expect(plan?.attachSessionName).toBeUndefined();
 		expect(plan?.branch).toBe("feature/demo");
 		expect(plan?.project).toBe("/repo/worktree-b");
@@ -1258,7 +1314,7 @@ describe("default GJC tmux launch", () => {
 		});
 
 		expect(plan).toBeDefined();
-		if (!plan) throw new Error("expected tmux plan");
+		if (plan?.kind !== "native-managed-create") throw new Error("expected native tmux plan");
 		expect(plan.sessionId).toBe(plan.sessionName);
 		if (!plan.sessionId || !plan.sessionStateFile) throw new Error("expected tmux session id and state file");
 		// The runtime state path is rooted on the GJC session (GJC_SESSION_ID), not the
@@ -2002,7 +2058,7 @@ it("emits a BOM-less UTF-16LE encoded command and a direct `&` invocation for na
 		existingBranchSessionName: null,
 	});
 	expect(plan).toBeDefined();
-	if (!plan) throw new Error("expected tmux plan for win32 --tmux launch");
+	if (!plan?.innerCommand) throw new Error("expected tmux plan with an inner command for win32 --tmux launch");
 	const encodedMatch = plan.innerCommand.match(/-EncodedCommand\s+(\S+)/);
 	expect(encodedMatch).not.toBeNull();
 	if (!encodedMatch) throw new Error("expected -EncodedCommand in inner command");
@@ -2239,43 +2295,48 @@ it("preserves a native Linux profile failure without retrying or cleaning up", (
 });
 
 it("refuses psmux without name-only mutation, retry, attach, or cleanup", () => {
-	const calls: Array<{ command: string; args: string[] }> = [];
-	const diagnostics: string[] = [];
-	expect(() =>
-		launchDefaultTmuxIfNeeded({
-			parsed: args({ messages: ["hello world"], tmux: true }),
-			rawArgs: ["--tmux", "hello world"],
-			cwd: "/repo",
-			env: { GJC_TMUX_COMMAND: "psmux", GJC_PSMUX_COMMAND: "psmux" },
-			argv: ["bun", "packages/coding-agent/src/cli.ts"],
-			execPath: "/bin/bun",
-			platform: "win32",
-			tty: interactiveTty,
-			tmuxAvailable: true,
-			currentBranch: "",
-			existingBranchSessionName: null,
-			diagnosticWriter: message => diagnostics.push(message),
-			spawnSync: (_command, spawnArgs) => {
-				calls.push({ command: spawnArgs[0], args: spawnArgs });
-				return { exitCode: 0, stdout: "" };
-			},
-		}),
-	).toThrow("gjc_tmux_owner_isolation_native_session_identity_unavailable");
-	expect(calls.filter(call => call.command === "new-session")).toHaveLength(0);
-	expect(
-		calls.some(call =>
-			[
-				"has-session",
-				"rename-window",
-				"set-option",
-				"set-window-option",
-				"resize-window",
-				"attach-session",
-				"kill-session",
-			].includes(call.command),
-		),
-	).toBe(false);
-	expect(diagnostics).toEqual([expect.stringContaining("psmux cannot provide immutable owner identity")]);
+	__setBinaryResolverForTests(candidate => (candidate === "psmux" ? "/fake/psmux" : null));
+	try {
+		const calls: Array<{ command: string; args: string[] }> = [];
+		const diagnostics: string[] = [];
+		expect(() =>
+			launchDefaultTmuxIfNeeded({
+				parsed: args({ messages: ["hello world"], tmux: true }),
+				rawArgs: ["--tmux", "hello world"],
+				cwd: "/repo",
+				env: { GJC_TMUX_COMMAND: "psmux", GJC_PSMUX_COMMAND: "psmux" },
+				argv: ["bun", "packages/coding-agent/src/cli.ts"],
+				execPath: "/bin/bun",
+				platform: "win32",
+				tty: interactiveTty,
+				tmuxAvailable: true,
+				currentBranch: "",
+				existingBranchSessionName: null,
+				diagnosticWriter: message => diagnostics.push(message),
+				spawnSync: (_command, spawnArgs) => {
+					calls.push({ command: spawnArgs[0], args: spawnArgs });
+					return { exitCode: 0, stdout: "" };
+				},
+			}),
+		).toThrow("gjc_tmux_owner_isolation_native_session_identity_unavailable");
+		expect(calls.filter(call => call.command === "new-session")).toHaveLength(0);
+		expect(
+			calls.some(call =>
+				[
+					"has-session",
+					"rename-window",
+					"set-option",
+					"set-window-option",
+					"resize-window",
+					"attach-session",
+					"kill-session",
+				].includes(call.command),
+			),
+		).toBe(false);
+		expect(diagnostics).toEqual([expect.stringContaining("psmux cannot provide immutable owner identity")]);
+	} finally {
+		__setBinaryResolverForTests(null);
+	}
 });
 
 it("does not retry a native tmux attach os error 10061", () => {
@@ -2787,7 +2848,7 @@ describe("tmux owner isolation launch gate", () => {
 		expect(calls.filter(call => call[1] === "kill-session")).toEqual([]);
 	});
 
-	it("refuses psmux before any existing-session mutation", () => {
+	it("refuses psmux without an explicit attach candidate before any existing-session mutation", () => {
 		const calls: string[][] = [];
 		__setBinaryResolverForTests(candidate => (candidate === "psmux" ? "/fake/psmux" : null));
 		try {

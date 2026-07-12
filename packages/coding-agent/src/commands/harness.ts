@@ -19,7 +19,7 @@ import {
 	GJC_TMUX_OWNER_SERVER_KEY_ENV,
 	GJC_TMUX_OWNER_STATE_DIR_ENV,
 } from "../gjc-runtime/session-state-sidecar";
-import { resolveGjcTmuxBinary, resolveGjcTmuxCommand, sanitizeTmuxToken } from "../gjc-runtime/tmux-common";
+import { type ProviderResolution, resolveGjcTmuxProvider, sanitizeTmuxToken } from "../gjc-runtime/tmux-common";
 import {
 	captureOwnerGenerationBaselineSync,
 	classifyCgroup,
@@ -663,6 +663,14 @@ function deterministicHarnessTmuxSessionName(sessionId: string): string {
 	return `gajae_code_harness_${sanitizeTmuxToken(sessionId)}`;
 }
 
+function harnessTmuxProviderError(kind: Exclude<ProviderResolution["kind"], "native-tmux">): string {
+	return kind === "psmux" ? "harness_tmux_psmux_unsupported" : "harness_tmux_provider_ambiguous";
+}
+
+function harnessTmuxProviderGuidance(): string {
+	return "Set GJC_TMUX_COMMAND to a verified native tmux binary before starting or recovering a detached harness owner.";
+}
+
 async function loadState(root: string, sessionId: string): Promise<SessionState> {
 	const state = await readSessionState(root, sessionId);
 	if (!state) throw new Error(`session_not_found:${sessionId}`);
@@ -977,11 +985,19 @@ export default class Harness extends Command {
 		reason: string | null;
 		cleanup?: () => Promise<void>;
 	}> {
-		const tmuxCommand = resolveGjcTmuxCommand();
+		const tmuxProvider = resolveGjcTmuxProvider({ env: process.env });
 		const sessionName = deterministicHarnessTmuxSessionName(sessionId);
+		if (tmuxProvider.kind === "ambiguous")
+			return {
+				started: false,
+				sessionName,
+				socketKey: null,
+				reason: "tmux-owner-provider_ambiguous:set-GJC_TMUX_COMMAND-to-native-tmux",
+			};
+		const tmuxCommand = tmuxProvider.command;
 		if (Bun.which(tmuxCommand) === null)
 			return { started: false, sessionName, socketKey: null, reason: "tmux-unavailable" };
-		if (resolveGjcTmuxBinary({ env: process.env }).isPsmux)
+		if (tmuxProvider.kind === "psmux")
 			return {
 				started: false,
 				sessionName,
@@ -1258,6 +1274,18 @@ export default class Harness extends Command {
 			});
 			process.exitCode = 1;
 			return;
+		}
+		if (input.detach === true) {
+			const provider = resolveGjcTmuxProvider({ env: process.env });
+			if (provider.kind !== "native-tmux") {
+				writeJson({
+					ok: false,
+					error: harnessTmuxProviderError(provider.kind),
+					evidence: { guidance: harnessTmuxProviderGuidance() },
+				});
+				process.exitCode = 1;
+				return;
+			}
 		}
 		const workspace = resolveInputWorkspace(input);
 		const sessionId = typeof input.sessionId === "string" ? input.sessionId : generateSessionId();
@@ -1555,6 +1583,16 @@ export default class Harness extends Command {
 	async #recoverWithoutOwner(root: string, sessionId: string, input: Record<string, unknown>): Promise<void> {
 		const budget = resolveRetryBudget(input);
 		let state = await loadState(root, sessionId);
+		const provider = resolveGjcTmuxProvider({ env: process.env });
+		if (provider.kind !== "native-tmux") {
+			writeJson({
+				ok: false,
+				error: harnessTmuxProviderError(provider.kind),
+				evidence: { guidance: harnessTmuxProviderGuidance() },
+			});
+			process.exitCode = 1;
+			return;
+		}
 		const beforeExit = await buildOwnerExitEvidence(root, state);
 		const { observation, completedTerminalEvent } = await buildObservation(root, state, false);
 		state = await markVanishedOwnerBlocked(root, state, observation, completedTerminalEvent);

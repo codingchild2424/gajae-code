@@ -22,13 +22,12 @@ import {
 	writeWorkflowEnvelopeAtomic,
 } from "./state-writer";
 import {
-	buildGjcTmuxExactOptionTarget,
 	buildGjcTmuxUntaggedSessionHint,
 	GJC_TMUX_ACTIVE_SESSION_ENV,
 	GJC_TMUX_PROFILE_OPTION,
 	GJC_TMUX_PROFILE_VALUE,
-	resolveGjcTmuxBinary,
-	resolveGjcTmuxCommand,
+	type ProviderResolution,
+	resolveGjcTmuxProvider,
 } from "./tmux-common";
 
 export type GjcTeamPhase = "starting" | "running" | "awaiting_integration" | "complete" | "failed" | "cancelled";
@@ -49,6 +48,26 @@ export const GJC_TEAM_MAX_WORKERS = 20;
 const GJC_TEAM_WORKER_CLI_ENV = "GJC_TEAM_WORKER_CLI";
 const GJC_TEAM_WORKER_CLI_MAP_ENV = "GJC_TEAM_WORKER_CLI_MAP";
 
+function teamTmuxProviderError(kind: Exclude<ProviderResolution["kind"], "native-tmux">): Error {
+	return new Error(
+		kind === "psmux"
+			? "gjc_team_psmux_unsupported"
+			: "gjc_team_tmux_provider_ambiguous: set GJC_TMUX_COMMAND to a verified native tmux binary",
+	);
+}
+
+function requireNativeTeamTmuxCommand(
+	env: NodeJS.ProcessEnv = process.env,
+	platform: NodeJS.Platform = process.platform,
+	command?: string,
+): string {
+	const provider = resolveGjcTmuxProvider({
+		env: command ? { ...env, GJC_TMUX_COMMAND: command } : env,
+		platform,
+	});
+	if (provider.kind !== "native-tmux") throw teamTmuxProviderError(provider.kind);
+	return provider.command;
+}
 export type GjcTeamWorkerCli = "gjc";
 type GjcTeamWorkerCliMode = "auto" | GjcTeamWorkerCli;
 
@@ -1083,7 +1102,7 @@ async function readConfig(dir: string): Promise<GjcTeamConfig> {
 	return {
 		...config,
 		max_workers: config.max_workers ?? GJC_TEAM_MAX_WORKERS,
-		tmux_command: config.tmux_command ?? resolveGjcTmuxCommand(),
+		tmux_command: config.tmux_command ?? requireNativeTeamTmuxCommand(),
 		tmux_session: tmuxSessionName,
 		tmux_session_name: tmuxSessionName,
 		tmux_target: config.tmux_target ?? config.tmux_session ?? tmuxSessionName,
@@ -1854,9 +1873,11 @@ export function resolveWorkerWorktreePath(input: {
 	teamName: string;
 	workerId: string;
 	platform: NodeJS.Platform;
-	isPsmux: boolean;
+	providerKind: ProviderResolution["kind"];
 }): string {
-	if (input.platform === "win32" && input.isPsmux) {
+	const providerKind = input.providerKind;
+	if (providerKind === "ambiguous") throw teamTmuxProviderError(providerKind);
+	if (input.platform === "win32" && providerKind === "psmux") {
 		const slug = stableHash([input.repoRoot, input.stateDir, input.teamName].join("\0")).slice(0, 12);
 		return path.join(getWorktreesDir(), `team-${slug}-${input.workerId}`);
 	}
@@ -1869,7 +1890,7 @@ async function ensureWorkerWorktree(
 	worker: GjcTeamWorker,
 	mode: GjcTeamWorktreeMode,
 	platform: NodeJS.Platform,
-	isPsmux: boolean,
+	providerKind: ProviderResolution["kind"],
 ): Promise<GjcTeamWorker> {
 	if (!mode.enabled) return worker;
 	if (!isGitRepository(cwd)) throw new Error(`team_worktree_requires_git_repo:${cwd}`);
@@ -1881,7 +1902,7 @@ async function ensureWorkerWorktree(
 		teamName,
 		workerId: worker.id,
 		platform,
-		isPsmux,
+		providerKind,
 	});
 	const existing = findWorktreePath(repoRoot, worktreePath);
 	let created = false;
@@ -1919,7 +1940,7 @@ function buildTeamTmuxLeaderRequirementMessage(detail?: string): string {
 }
 function readGjcTmuxProfileValue(tmuxCommand: string, sessionName: string): string {
 	const result = Bun.spawnSync(
-		[tmuxCommand, "show-options", "-qv", "-t", buildGjcTmuxExactOptionTarget(sessionName), GJC_TMUX_PROFILE_OPTION],
+		[tmuxCommand, "show-options", "-qv", "-t", `=${sessionName}:`, GJC_TMUX_PROFILE_OPTION],
 		{
 			stdout: "pipe",
 			stderr: "pipe",
@@ -1931,14 +1952,7 @@ function readGjcTmuxProfileValue(tmuxCommand: string, sessionName: string): stri
 
 function tagTmuxSessionAsGjcLeader(tmuxCommand: string, sessionName: string): boolean {
 	const result = Bun.spawnSync(
-		[
-			tmuxCommand,
-			"set-option",
-			"-t",
-			buildGjcTmuxExactOptionTarget(sessionName),
-			GJC_TMUX_PROFILE_OPTION,
-			GJC_TMUX_PROFILE_VALUE,
-		],
+		[tmuxCommand, "set-option", "-t", `=${sessionName}:`, GJC_TMUX_PROFILE_OPTION, GJC_TMUX_PROFILE_VALUE],
 		{
 			stdout: "pipe",
 			stderr: "pipe",
@@ -1948,15 +1962,12 @@ function tagTmuxSessionAsGjcLeader(tmuxCommand: string, sessionName: string): bo
 }
 
 function readCurrentTmuxLeaderContext(tmuxCommand: string, env: NodeJS.ProcessEnv): GjcTmuxLeaderContext {
-	if (Bun.which(tmuxCommand) === null)
-		throw new Error(buildTeamTmuxLeaderRequirementMessage(`tmux_not_installed:${tmuxCommand}`));
-	// Prefer the explicit GJC-managed session name propagated by `gjc --tmux`
-	// (GJC_TMUX_ACTIVE_SESSION). Under psmux on Windows the inherited TMUX_PANE
-	// can resolve to the wrong/default session, so querying the tagged session
-	// by name is authoritative for GJC-launched leaders. Fall back to TMUX_PANE,
-	// then to the ambient session, to keep native tmux/WSL flows unchanged.
+	if (Bun.which(tmuxCommand) === null) throw new Error(buildTeamTmuxLeaderRequirementMessage("tmux_not_installed"));
+	// Prefer the explicit GJC-managed session name propagated by `gjc --tmux`.
+	// It authoritatively identifies a GJC-launched leader; fall back to TMUX_PANE,
+	// then to the ambient session, to preserve native tmux/WSL flows.
 	const activeSession = env[GJC_TMUX_ACTIVE_SESSION_ENV]?.trim();
-	const displayTarget = activeSession ? buildGjcTmuxExactOptionTarget(activeSession, { env }) : env.TMUX_PANE?.trim();
+	const displayTarget = activeSession ? `=${activeSession}:` : env.TMUX_PANE?.trim();
 	const args = displayTarget
 		? ["display-message", "-p", "-t", displayTarget, "#S:#I #{pane_id}"]
 		: ["display-message", "-p", "#S:#I #{pane_id}"];
@@ -1966,17 +1977,13 @@ function readCurrentTmuxLeaderContext(tmuxCommand: string, env: NodeJS.ProcessEn
 		// query failure so the caller gets actionable guidance instead of raw
 		// tmux stderr. `gjc team` needs a tmux leader; outside tmux there is none.
 		const insideTmux = Boolean(env.TMUX?.trim() || env.TMUX_PANE?.trim() || activeSession);
-		const stderr = result.stderr.toString().trim();
-		throw new Error(
-			buildTeamTmuxLeaderRequirementMessage(
-				insideTmux ? `tmux_query_failed${stderr ? `:${stderr}` : ""}` : "not_inside_tmux",
-			),
-		);
+
+		throw new Error(buildTeamTmuxLeaderRequirementMessage(insideTmux ? "tmux_query_failed" : "not_inside_tmux"));
 	}
 	const [sessionAndWindow = "", leaderPaneId = ""] = result.stdout.toString().trim().split(/\s+/);
 	const [sessionName = "", windowIndex = ""] = sessionAndWindow.split(":");
 	if (!sessionName || !windowIndex || !leaderPaneId.startsWith("%"))
-		throw new Error(buildTeamTmuxLeaderRequirementMessage(`invalid_tmux_context:${result.stdout.toString().trim()}`));
+		throw new Error(buildTeamTmuxLeaderRequirementMessage("invalid_tmux_context"));
 	if (readGjcTmuxProfileValue(tmuxCommand, sessionName) !== GJC_TMUX_PROFILE_VALUE) {
 		// Adopt any real tmux leader as a GJC team leader — including a session
 		// the user created outside `gjc --tmux` — by writing GJC's @gjc-profile
@@ -1989,7 +1996,7 @@ function readCurrentTmuxLeaderContext(tmuxCommand: string, env: NodeJS.ProcessEn
 		if (!tagged || readGjcTmuxProfileValue(tmuxCommand, sessionName) !== GJC_TMUX_PROFILE_VALUE)
 			throw new Error(
 				buildTeamTmuxLeaderRequirementMessage(
-					`unmanaged_tmux_session:${sessionName} — ${buildGjcTmuxUntaggedSessionHint(tmuxCommand)}`,
+					`unmanaged_tmux_session:${sessionName} — ${buildGjcTmuxUntaggedSessionHint("tmux")}`,
 				),
 			);
 	}
@@ -3027,8 +3034,7 @@ export async function startGjcTeam(options: GjcTeamStartOptions): Promise<GjcTea
 	const createdAt = now();
 	const worktreeMode = resolveDefaultWorktreeMode(options.worktreeMode);
 	const platform = options.platform ?? process.platform;
-	const tmuxBinary = resolveGjcTmuxBinary({ env, platform });
-	const tmuxCommand = tmuxBinary.command;
+	const tmuxCommand = requireNativeTeamTmuxCommand(env, platform);
 	const tmuxContext = options.dryRun
 		? { sessionName: "dry-run", windowIndex: "0", leaderPaneId: "%dry-run-leader", target: "dry-run:0" }
 		: readCurrentTmuxLeaderContext(tmuxCommand, env);
@@ -3040,7 +3046,7 @@ export async function startGjcTeam(options: GjcTeamStartOptions): Promise<GjcTea
 			workers.push(
 				options.dryRun
 					? worker
-					: await ensureWorkerWorktree(cwd, dir, teamName, worker, worktreeMode, platform, tmuxBinary.isPsmux),
+					: await ensureWorkerWorktree(cwd, dir, teamName, worker, worktreeMode, platform, "native-tmux"),
 			);
 	} catch (error) {
 		await rollbackCreatedWorktrees(workers);
@@ -3471,6 +3477,7 @@ export async function shutdownGjcTeam(
 ): Promise<GjcTeamSnapshot> {
 	const dir = await findTeamDir(teamName, cwd, env);
 	const config = await readConfig(dir);
+	requireNativeTeamTmuxCommand(env, process.platform, config.tmux_command);
 	const tasks = await readTasks(dir);
 	const evidenceFailures = tasks
 		.map(task => {

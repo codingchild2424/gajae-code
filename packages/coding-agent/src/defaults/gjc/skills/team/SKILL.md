@@ -89,6 +89,7 @@ Before running `$team`, confirm:
 3. `gjc` command resolves to the intended install/build
 4. If running repo-local `node bin/gjc.js ...`, run `npm run build` after `src` changes
 5. Check HUD pane count in the leader window and avoid duplicate `hud --watch` panes before split
+6. On native Windows, the multiplexer resolver reports `native-tmux`; psmux and ambiguous verdicts refuse team creation before it creates state, worktrees, or panes.
 
 Suggested preflight:
 
@@ -140,7 +141,7 @@ When `$team` is used as a follow-up mode from ralplan, carry forward the approve
 
 ## Current Runtime Behavior (As Implemented)
 
-`gjc team` currently performs:
+`gjc team` first requires a native-tmux resolver verdict. On native Windows, psmux and ambiguous provider verdicts fail closed before state, worktrees, or panes are created. With native tmux, `gjc team` currently performs:
 
 1. Parse args (`N`, `agent-type`, task), default to 3 workers, and cap workers at 20.
 2. Non-dry-run: detect the current tmux leader context with `display-message -p "#S:#I #{pane_id}"` before creating state or worktrees.
@@ -311,10 +312,12 @@ Worker protocol:
 Useful runtime env vars:
 
 - `GJC_TMUX_COMMAND` / `GJC_TEAM_TMUX_COMMAND`
-  - tmux binary/name override (default `tmux` on POSIX, `psmux` / `pmux` / `tmux` on native Windows when one of those resolves on PATH). `GJC_TMUX_COMMAND` applies to every GJC tmux flow; `GJC_TEAM_TMUX_COMMAND` is honored as an alias by the team path. Both resolve through the same resolver, so the team leader and `gjc session ...` always target the same multiplexer. These values are executable path/name overrides, not shell command lines; do not include flags such as `psmux -L <namespace>` in the env var.
-  - Native Windows psmux support: psmux is the supported tmux-compatible multiplexer for native Windows `gjc --tmux`, `gjc session`, and `gjc team`. Psmux can be exposed as `psmux.exe` or as its `tmux.exe`/`pmux.exe` aliases. GJC probes `psmux` / `pmux` / `tmux` on Windows PATH, picks the first that resolves, and treats that binary as the multiplexer. Worker commands on Windows are emitted with PowerShell-safe `$env:VAR = 'value';` assignments so psmux's ConPTY panes inherit `GJC_TEAM_*` correctly.
-  - Multiplexer detection knobs (Windows): `GJC_PSMUX_COMMAND` forces a wrapper to be treated as psmux, `GJC_PSMUX_DETECTION=off` skips detection, `GJC_PSMUX_FORCE_DETECT=1` re-probes every call. The mouse / set-clipboard / mode-style UX profile is filtered out for psmux; the `@gjc-profile` ownership tag and branch / project / session identity markers still round-trip and are required for `gjc session` and `gjc team`.
-  - Windows psmux namespace boundary: psmux `-c <path>` cwd/start-directory flags do not isolate the server namespace; psmux uses the tmux-compatible global `-L <namespace>` flag for isolated server instances. GJC does not currently expose structured runtime `-L` support, because launch, `gjc session`, and `gjc team` must all carry the same namespace prefix together. If you need isolated psmux servers, start `psmux -L <namespace>` yourself before `gjc --tmux` and let GJC attach to it; do not pass `-L` through `GJC_TMUX_COMMAND`.
+  - Executable path/name override (default `tmux` on POSIX; native Windows resolves available `psmux`, `pmux`, or `tmux` candidates). `GJC_TMUX_COMMAND` applies to every GJC tmux flow; `GJC_TEAM_TMUX_COMMAND` is honored as a team-path alias. These values are executable path/name overrides, not shell command lines; do not include flags such as `psmux -L <namespace>`.
+  - On native Windows, resolver evidence classifies the selected executable as `native-tmux`, `psmux`, or `ambiguous` using resolved executable identity. This is required because `psmux.exe` and `tmux.exe` aliases may both report generic `tmux 3.3.6` version output. Ambiguous evidence emits an actionable diagnostic and never falls through as native tmux.
+  - `$team` / `gjc team` requires a `native-tmux` verdict. A psmux verdict refuses team creation because immutable owner identity is unavailable; an ambiguous verdict refuses before team state, worktrees, or panes are created. Existing psmux attachment also remains refused until its exact target proof passes a final-artifact owner-run Windows canary. Use WSL with Linux native tmux, or another verified native tmux installation, for Windows-host team work.
+  - `GJC_PSMUX_COMMAND` is a binary-identity override, not an unconditional force: it must resolve and identify the selected executable, or the resolver refuses as ambiguous. `GJC_PSMUX_DETECTION=off` disables companion discovery but does not classify canonical psmux evidence or an override conflict as native tmux. `GJC_PSMUX_FORCE_DETECT=1` re-evaluates the resolver instead of using its per-process cache.
+  - Linux fake executables may provide deterministic resolver coverage but are not native Windows evidence. Require an owner-run Windows canary before reporting Windows psmux compatibility.
+  - psmux `-c <path>` only chooses a start directory; it does not isolate the server namespace. psmux uses `-L <namespace>` for that, but GJC has no structured `-L` support and psmux namespaces remain outside GJC's managed lifecycle boundary.
 - `GJC_TEAM_WORKER_COMMAND`
   - worker command override (default resolves to active GJC entrypoint or `gjc`)
 - `GJC_TEAM_STATE_ROOT`

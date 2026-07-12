@@ -301,7 +301,7 @@ describe("native gjc team runtime", () => {
 			teamName: "windows-psmux-team",
 			workerId: "worker-1",
 			platform: "win32",
-			isPsmux: true,
+			providerKind: "psmux",
 		});
 
 		expect(workerPath.startsWith(getWorktreesDir())).toBe(true);
@@ -321,7 +321,7 @@ describe("native gjc team runtime", () => {
 			teamName: "posix-team",
 			workerId: "worker-1",
 			platform: "linux",
-			isPsmux: false,
+			providerKind: "native-tmux",
 		});
 
 		expect(workerPath).toBe(path.join(stateDir, "worktrees", "worker-1"));
@@ -643,6 +643,7 @@ describe("native gjc team runtime", () => {
 				PATH: process.env.PATH ?? "",
 				GJC_TEAM_WORKER_COMMAND: "true",
 				GJC_TEAM_TMUX_COMMAND: fakeTmux,
+				GJC_PSMUX_DETECTION: "off",
 			},
 		});
 
@@ -698,6 +699,7 @@ describe("native gjc team runtime", () => {
 				PATH: process.env.PATH ?? "",
 				GJC_TEAM_WORKER_COMMAND: "true",
 				GJC_TMUX_COMMAND: fakeTmux,
+				GJC_PSMUX_DETECTION: "off",
 			},
 		});
 
@@ -723,6 +725,7 @@ describe("native gjc team runtime", () => {
 				PATH: process.env.PATH ?? "",
 				GJC_TEAM_WORKER_COMMAND: "true",
 				GJC_TEAM_TMUX_COMMAND: fakeTmux,
+				GJC_PSMUX_DETECTION: "off",
 				// A stale/ambiguous inherited pane points at the wrong session; the
 				// explicit GJC-managed session name must win so workers land in the
 				// intended leader session (issue #531).
@@ -756,6 +759,7 @@ describe("native gjc team runtime", () => {
 				PATH: process.env.PATH ?? "",
 				GJC_TEAM_WORKER_COMMAND: "true",
 				GJC_TEAM_TMUX_COMMAND: fakeTmux,
+				GJC_PSMUX_DETECTION: "off",
 			},
 		});
 
@@ -770,64 +774,63 @@ describe("native gjc team runtime", () => {
 		expect(tmuxLog).not.toContain("new-session");
 	});
 
-	it("keeps psmux worker startup on empty-pane send-keys fallback", async () => {
+	it("rejects psmux worker startup before state, worktree, or pane mutation", async () => {
 		cleanupRoot = await createGitRepo();
 		const fakePsmux = await createFakeTmuxBin(cleanupRoot, { commandName: "psmux" });
 
-		const snapshot = await startGjcTeam({
-			workerCount: 1,
-			agentType: "executor",
-			task: "Start psmux worker",
-			teamName: "psmux-team",
-			cwd: cleanupRoot,
-			env: {
-				GJC_SESSION_ID: TEST_SESSION_ID,
-				PATH: process.env.PATH ?? "",
-				GJC_TEAM_WORKER_COMMAND: "true",
-				GJC_TEAM_TMUX_COMMAND: fakePsmux,
-			},
-		});
+		await expect(
+			startGjcTeam({
+				workerCount: 1,
+				agentType: "executor",
+				task: "Start psmux worker",
+				teamName: "psmux-team",
+				cwd: cleanupRoot,
+				env: {
+					GJC_SESSION_ID: TEST_SESSION_ID,
+					PATH: process.env.PATH ?? "",
+					GJC_TEAM_WORKER_COMMAND: "true",
+					GJC_TEAM_TMUX_COMMAND: fakePsmux,
+				},
+			}),
+		).rejects.toThrow("gjc_team_psmux_unsupported");
 
-		expect(snapshot.workers).toHaveLength(1);
+		expect(await Bun.file(teamStateDir(cleanupRoot, "psmux-team")).exists()).toBe(false);
+		expect(await Bun.file(path.join(cleanupRoot, "tmux-split-count")).exists()).toBe(false);
 		const tmuxLog = await Bun.file(path.join(cleanupRoot, "tmux.log")).text();
-		const splitLines = tmuxLog.split(/\r?\n/).filter(line => line.startsWith("split-window"));
-		expect(splitLines).toHaveLength(1);
-		expect(splitLines[0]).toContain("split-window -h -t %1 -d -P -F #{pane_id} -c ");
-		expect(splitLines[0]).not.toContain("worker-startup-ack");
-		expect(tmuxLog).toContain("send-keys -l -t %2");
-		expect(tmuxLog).toContain("worker-startup-ack");
-		expect(tmuxLog).toContain("send-keys -t %2 Enter");
+		expect(tmuxLog).not.toContain("display-message");
+		expect(tmuxLog).not.toContain("split-window");
+		expect(tmuxLog).not.toContain("send-keys");
+		expect(tmuxLog).not.toContain("set-option");
 	});
 
-	it("uses the short worker worktree root for Windows psmux even when -V prints a generic tmux banner", async () => {
+	it("rejects Windows psmux with a generic tmux banner before state, worktree, or pane mutation", async () => {
 		cleanupRoot = await createGitRepo();
 		const fakePsmux = await createFakeTmuxBin(cleanupRoot, { commandName: "psmux", versionOutput: "tmux 3.3.5" });
 
-		const snapshot = await startGjcTeam({
-			workerCount: 1,
-			agentType: "executor",
-			task: "Start Windows psmux worker",
-			teamName: "windows-generic-psmux-team",
-			cwd: cleanupRoot,
-			platform: "win32",
-			env: {
-				GJC_SESSION_ID: TEST_SESSION_ID,
-				PATH: process.env.PATH ?? "",
-				GJC_TEAM_WORKER_COMMAND: "true",
-				GJC_TEAM_TMUX_COMMAND: fakePsmux,
-			},
-		});
+		await expect(
+			startGjcTeam({
+				workerCount: 1,
+				agentType: "executor",
+				task: "Start Windows psmux worker",
+				teamName: "windows-generic-psmux-team",
+				cwd: cleanupRoot,
+				platform: "win32",
+				env: {
+					GJC_SESSION_ID: TEST_SESSION_ID,
+					PATH: process.env.PATH ?? "",
+					GJC_TEAM_WORKER_COMMAND: "true",
+					GJC_TEAM_TMUX_COMMAND: fakePsmux,
+				},
+			}),
+		).rejects.toThrow("gjc_team_psmux_unsupported");
 
-		const workerPath = snapshot.workers[0]?.worktree_path ?? "";
-		expect(workerPath.startsWith(getWorktreesDir())).toBe(true);
-		expect(workerPath).toContain("team-");
-		expect(workerPath).toContain("worker-1");
-		expect(workerPath).not.toContain("_session-test-session");
-		expect(workerPath).not.toContain(`${path.sep}state${path.sep}team${path.sep}`);
-
+		expect(await Bun.file(teamStateDir(cleanupRoot, "windows-generic-psmux-team")).exists()).toBe(false);
+		expect(await Bun.file(path.join(cleanupRoot, "tmux-split-count")).exists()).toBe(false);
 		const tmuxLog = await Bun.file(path.join(cleanupRoot, "tmux.log")).text();
-		expect(tmuxLog).toContain("split-window -h -t %1 -d -P -F #{pane_id} -c ");
-		expect(tmuxLog).toContain("send-keys -l -t %2");
+		expect(tmuxLog).not.toContain("display-message");
+		expect(tmuxLog).not.toContain("split-window");
+		expect(tmuxLog).not.toContain("send-keys");
+		expect(tmuxLog).not.toContain("set-option");
 	});
 	it("distributes explicit markdown lane sections into worker-owned initial tasks", async () => {
 		cleanupRoot = await fs.mkdtemp(path.join(os.tmpdir(), "gjc-team-runtime-"));
@@ -904,6 +907,7 @@ describe("native gjc team runtime", () => {
 					PATH: process.env.PATH ?? "",
 					GJC_TEAM_WORKER_COMMAND: "true",
 					GJC_TEAM_TMUX_COMMAND: fakeTmux,
+					GJC_PSMUX_DETECTION: "off",
 				},
 			}),
 		).rejects.toThrow("ambiguous_team_lane_split");
@@ -931,6 +935,7 @@ describe("native gjc team runtime", () => {
 					PATH: process.env.PATH ?? "",
 					GJC_TEAM_WORKER_COMMAND: "true",
 					GJC_TEAM_TMUX_COMMAND: fakeTmux,
+					GJC_PSMUX_DETECTION: "off",
 				},
 			}),
 		).rejects.toThrow(/gjc_team_requires_tmux_leader: start a tmux session first/);
@@ -941,7 +946,7 @@ describe("native gjc team runtime", () => {
 		).toBe(false);
 	});
 
-	it("fails with friendly guidance when tmux is not installed", async () => {
+	it("reports a bounded ambiguous-provider diagnostic for an unresolved explicit tmux command", async () => {
 		cleanupRoot = await createGitRepo();
 
 		await expect(
@@ -958,9 +963,10 @@ describe("native gjc team runtime", () => {
 					GJC_TEAM_TMUX_COMMAND: "gjc-nonexistent-tmux-binary-xyz",
 				},
 			}),
-		).rejects.toThrow(/gjc_team_requires_tmux_leader:.*tmux_not_installed/);
+		).rejects.toThrow("gjc_team_tmux_provider_ambiguous: set GJC_TMUX_COMMAND to a verified native tmux binary");
 
-		expect(await Bun.file(path.join(teamStateDir(cleanupRoot, "no-tmux-team"), "phase.json")).exists()).toBe(false);
+		expect(await Bun.file(teamStateDir(cleanupRoot, "no-tmux-team")).exists()).toBe(false);
+		expect(await Bun.file(path.join(cleanupRoot, "tmux.log")).exists()).toBe(false);
 	});
 
 	it("fails with not_inside_tmux guidance when run outside any tmux session", async () => {
@@ -979,6 +985,7 @@ describe("native gjc team runtime", () => {
 					PATH: process.env.PATH ?? "",
 					GJC_TEAM_WORKER_COMMAND: "true",
 					GJC_TEAM_TMUX_COMMAND: fakeTmux,
+					GJC_PSMUX_DETECTION: "off",
 				},
 			}),
 		).rejects.toThrow(/gjc_team_requires_tmux_leader:.*not_inside_tmux/);
@@ -1004,6 +1011,7 @@ describe("native gjc team runtime", () => {
 					PATH: process.env.PATH ?? "",
 					GJC_TEAM_WORKER_COMMAND: "true",
 					GJC_TEAM_TMUX_COMMAND: fakeTmux,
+					GJC_PSMUX_DETECTION: "off",
 				},
 			}),
 		).rejects.toThrow(/unmanaged_tmux_session:test-session/);
@@ -1042,6 +1050,7 @@ describe("native gjc team runtime", () => {
 				PATH: process.env.PATH ?? "",
 				GJC_TEAM_WORKER_COMMAND: "true",
 				GJC_TEAM_TMUX_COMMAND: fakeTmux,
+				GJC_PSMUX_DETECTION: "off",
 				GJC_TMUX_LAUNCHED: "1",
 			},
 		});
@@ -1072,6 +1081,7 @@ describe("native gjc team runtime", () => {
 				PATH: process.env.PATH ?? "",
 				GJC_TEAM_WORKER_COMMAND: "true",
 				GJC_TEAM_TMUX_COMMAND: fakeTmux,
+				GJC_PSMUX_DETECTION: "off",
 				TMUX: "/tmp/tmux-501/default,1,0",
 			},
 		});
@@ -1101,6 +1111,7 @@ describe("native gjc team runtime", () => {
 					PATH: process.env.PATH ?? "",
 					GJC_TEAM_WORKER_COMMAND: "true",
 					GJC_TEAM_TMUX_COMMAND: fakeTmux,
+					GJC_PSMUX_DETECTION: "off",
 				},
 			}),
 		).rejects.toThrow(/split failed|tmux_split_failed/);
@@ -1129,6 +1140,7 @@ describe("native gjc team runtime", () => {
 				PATH: process.env.PATH ?? "",
 				GJC_TEAM_WORKER_COMMAND: "true",
 				GJC_TEAM_TMUX_COMMAND: fakeTmux,
+				GJC_PSMUX_DETECTION: "off",
 			},
 		});
 
@@ -1155,6 +1167,7 @@ describe("native gjc team runtime", () => {
 				PATH: process.env.PATH ?? "",
 				GJC_TEAM_WORKER_COMMAND: "true",
 				GJC_TEAM_TMUX_COMMAND: fakeTmux,
+				GJC_PSMUX_DETECTION: "off",
 			},
 		});
 		const worktreePath = snapshot.workers[0]?.worktree_path ?? "";
@@ -1187,6 +1200,7 @@ describe("native gjc team runtime", () => {
 				PATH: process.env.PATH ?? "",
 				GJC_TEAM_WORKER_COMMAND: "true",
 				GJC_TEAM_TMUX_COMMAND: fakeTmux,
+				GJC_PSMUX_DETECTION: "off",
 			},
 		});
 		const configPath = path.join(snapshot.state_dir, "config.json");
@@ -1200,6 +1214,7 @@ describe("native gjc team runtime", () => {
 			PATH: process.env.PATH ?? "",
 			GJC_SESSION_ID: TEST_SESSION_ID,
 			GJC_TEAM_TMUX_COMMAND: fakeTmux,
+			GJC_PSMUX_DETECTION: "off",
 		});
 
 		const tmuxLog = await Bun.file(path.join(cleanupRoot, "tmux.log")).text();
@@ -1221,6 +1236,7 @@ describe("native gjc team runtime", () => {
 				PATH: process.env.PATH ?? "",
 				GJC_TEAM_WORKER_COMMAND: "true",
 				GJC_TEAM_TMUX_COMMAND: fakeTmux,
+				GJC_PSMUX_DETECTION: "off",
 			},
 		});
 		const worktreePath = snapshot.workers[0]?.worktree_path ?? "";
@@ -1918,6 +1934,7 @@ describe("native gjc team runtime", () => {
 				PATH: process.env.PATH ?? "",
 				GJC_TEAM_WORKER_COMMAND: "true",
 				GJC_TEAM_TMUX_COMMAND: fakeTmux,
+				GJC_PSMUX_DETECTION: "off",
 			},
 		});
 		const stateDir = snapshot.state_dir;
@@ -1925,6 +1942,7 @@ describe("native gjc team runtime", () => {
 			PATH: process.env.PATH ?? "",
 			GJC_SESSION_ID: TEST_SESSION_ID,
 			GJC_TEAM_TMUX_COMMAND: fakeTmux,
+			GJC_PSMUX_DETECTION: "off",
 		});
 		expect(claim.ok).toBe(true);
 		const config = await readTeamConfig(stateDir);
@@ -1937,6 +1955,7 @@ describe("native gjc team runtime", () => {
 			PATH: process.env.PATH ?? "",
 			GJC_SESSION_ID: TEST_SESSION_ID,
 			GJC_TEAM_TMUX_COMMAND: fakeTmux,
+			GJC_PSMUX_DETECTION: "off",
 		});
 
 		expect(recovered.task_counts.pending).toBe(1);
@@ -2583,6 +2602,7 @@ describe("native gjc team runtime", () => {
 				PATH: process.env.PATH ?? "",
 				GJC_TEAM_WORKER_COMMAND: "true",
 				GJC_TEAM_TMUX_COMMAND: fakeTmux,
+				GJC_PSMUX_DETECTION: "off",
 			},
 		});
 		const config = await readTeamConfig(snapshot.state_dir);
@@ -2594,6 +2614,7 @@ describe("native gjc team runtime", () => {
 			PATH: process.env.PATH ?? "",
 			GJC_SESSION_ID: TEST_SESSION_ID,
 			GJC_TEAM_TMUX_COMMAND: fakeTmux,
+			GJC_PSMUX_DETECTION: "off",
 		});
 
 		expect(await Bun.file(path.join(cleanupRoot, "worker-output.txt")).text()).toBe("from worker\n");
@@ -2642,6 +2663,7 @@ describe("native gjc team runtime", () => {
 				PATH: process.env.PATH ?? "",
 				GJC_TEAM_WORKER_COMMAND: "true",
 				GJC_TEAM_TMUX_COMMAND: fakeTmux,
+				GJC_PSMUX_DETECTION: "off",
 			},
 		});
 		const config = await readTeamConfig(snapshot.state_dir);
@@ -2654,6 +2676,7 @@ describe("native gjc team runtime", () => {
 			PATH: process.env.PATH ?? "",
 			GJC_SESSION_ID: TEST_SESSION_ID,
 			GJC_TEAM_TMUX_COMMAND: fakeTmux,
+			GJC_PSMUX_DETECTION: "off",
 		});
 
 		expect(await Bun.file(path.join(cleanupRoot, "semantic.txt")).text()).toBe("semantic\n");
@@ -2676,6 +2699,7 @@ describe("native gjc team runtime", () => {
 				PATH: process.env.PATH ?? "",
 				GJC_TEAM_WORKER_COMMAND: "true",
 				GJC_TEAM_TMUX_COMMAND: fakeTmux,
+				GJC_PSMUX_DETECTION: "off",
 			},
 		});
 		const config = await readTeamConfig(snapshot.state_dir);
@@ -2718,6 +2742,7 @@ describe("native gjc team runtime", () => {
 				PATH: process.env.PATH ?? "",
 				GJC_TEAM_WORKER_COMMAND: "true",
 				GJC_TEAM_TMUX_COMMAND: fakeTmux,
+				GJC_PSMUX_DETECTION: "off",
 			},
 		});
 		const config = await readTeamConfig(snapshot.state_dir);
@@ -2783,6 +2808,7 @@ describe("native gjc team runtime", () => {
 				PATH: process.env.PATH ?? "",
 				GJC_TEAM_WORKER_COMMAND: "true",
 				GJC_TEAM_TMUX_COMMAND: fakeTmux,
+				GJC_PSMUX_DETECTION: "off",
 			},
 		});
 		const config = await readTeamConfig(snapshot.state_dir);
@@ -2795,12 +2821,14 @@ describe("native gjc team runtime", () => {
 			PATH: process.env.PATH ?? "",
 			GJC_SESSION_ID: TEST_SESSION_ID,
 			GJC_TEAM_TMUX_COMMAND: fakeTmux,
+			GJC_PSMUX_DETECTION: "off",
 		});
 		const leaderAfterFirst = runGit(cleanupRoot, ["rev-parse", "HEAD"]);
 		const second = await monitorGjcTeam("diverged-team", cleanupRoot, {
 			PATH: process.env.PATH ?? "",
 			GJC_SESSION_ID: TEST_SESSION_ID,
 			GJC_TEAM_TMUX_COMMAND: fakeTmux,
+			GJC_PSMUX_DETECTION: "off",
 		});
 
 		expect(await Bun.file(path.join(cleanupRoot, "worker.txt")).text()).toBe("worker\n");
@@ -2828,6 +2856,7 @@ describe("native gjc team runtime", () => {
 				PATH: process.env.PATH ?? "",
 				GJC_TEAM_WORKER_COMMAND: "true",
 				GJC_TEAM_TMUX_COMMAND: fakeTmux,
+				GJC_PSMUX_DETECTION: "off",
 			},
 		});
 		const config = await readTeamConfig(snapshot.state_dir);
@@ -2840,6 +2869,7 @@ describe("native gjc team runtime", () => {
 			PATH: process.env.PATH ?? "",
 			GJC_SESSION_ID: TEST_SESSION_ID,
 			GJC_TEAM_TMUX_COMMAND: fakeTmux,
+			GJC_PSMUX_DETECTION: "off",
 		});
 
 		const workerState = monitored.integration_by_worker?.["worker-1"];
@@ -2870,6 +2900,7 @@ describe("native gjc team runtime", () => {
 				PATH: process.env.PATH ?? "",
 				GJC_TEAM_WORKER_COMMAND: "true",
 				GJC_TEAM_TMUX_COMMAND: fakeTmux,
+				GJC_PSMUX_DETECTION: "off",
 			},
 		});
 		const config = await readTeamConfig(snapshot.state_dir);
@@ -2898,6 +2929,7 @@ describe("native gjc team runtime", () => {
 			PATH: process.env.PATH ?? "",
 			GJC_SESSION_ID: TEST_SESSION_ID,
 			GJC_TEAM_TMUX_COMMAND: fakeTmux,
+			GJC_PSMUX_DETECTION: "off",
 		});
 
 		expect(monitored.task_counts.completed).toBe(1);
@@ -2928,6 +2960,7 @@ describe("native gjc team runtime", () => {
 				PATH: process.env.PATH ?? "",
 				GJC_TEAM_WORKER_COMMAND: "true",
 				GJC_TEAM_TMUX_COMMAND: fakeTmux,
+				GJC_PSMUX_DETECTION: "off",
 			},
 		});
 		const config = await readTeamConfig(snapshot.state_dir);
@@ -2942,6 +2975,7 @@ describe("native gjc team runtime", () => {
 			PATH: process.env.PATH ?? "",
 			GJC_SESSION_ID: TEST_SESSION_ID,
 			GJC_TEAM_TMUX_COMMAND: fakeTmux,
+			GJC_PSMUX_DETECTION: "off",
 		});
 
 		const workerState = monitored.integration_by_worker?.["worker-1"];
@@ -2971,6 +3005,7 @@ describe("native gjc team runtime", () => {
 				PATH: process.env.PATH ?? "",
 				GJC_TEAM_WORKER_COMMAND: "true",
 				GJC_TEAM_TMUX_COMMAND: fakeTmux,
+				GJC_PSMUX_DETECTION: "off",
 			},
 		});
 		await writeWorkerStatus(snapshot.state_dir, "worker-1", "idle");
@@ -2983,6 +3018,7 @@ describe("native gjc team runtime", () => {
 			PATH: process.env.PATH ?? "",
 			GJC_SESSION_ID: TEST_SESSION_ID,
 			GJC_TEAM_TMUX_COMMAND: fakeTmux,
+			GJC_PSMUX_DETECTION: "off",
 		});
 		const leaderHead = runGit(cleanupRoot, ["rev-parse", "HEAD"]);
 
@@ -3011,6 +3047,7 @@ describe("native gjc team runtime", () => {
 				PATH: process.env.PATH ?? "",
 				GJC_TEAM_WORKER_COMMAND: "true",
 				GJC_TEAM_TMUX_COMMAND: fakeTmux,
+				GJC_PSMUX_DETECTION: "off",
 			},
 		});
 		const config = await readTeamConfig(snapshot.state_dir);

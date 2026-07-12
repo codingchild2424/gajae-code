@@ -3,7 +3,7 @@ import * as crypto from "node:crypto";
 import * as fsSync from "node:fs";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
-import { resolveGjcTmuxBinary } from "./psmux-detect";
+
 import { tmuxRuntimeSessionPath } from "./session-layout";
 import {
 	GJC_COORDINATOR_SESSION_ID_ENV,
@@ -13,8 +13,6 @@ import {
 	GJC_TMUX_OWNER_STATE_DIR_ENV,
 } from "./session-state-sidecar";
 import {
-	buildGjcTmuxExactOptionTarget,
-	buildGjcTmuxExactSessionTarget,
 	buildGjcTmuxProfileCommands,
 	buildGjcTmuxSessionName,
 	buildGjcTmuxSessionSlug,
@@ -30,7 +28,8 @@ import {
 	GJC_TMUX_SESSION_STATE_FILE_OPTION,
 	GJC_TMUX_VERSION_OPTION,
 	normalizeTmuxCreatedAt,
-	resolveGjcTmuxCommand,
+	type ProviderResolution,
+	resolveGjcTmuxProvider,
 } from "./tmux-common";
 import {
 	captureOwnerGenerationBaselineSync,
@@ -148,9 +147,28 @@ export function __setMutationServerProofForTests(
 	mutationServerProofTestDependency = dependency;
 }
 
+function tmuxProviderError(kind: Exclude<ProviderResolution["kind"], "native-tmux">): Error {
+	return new Error(
+		kind === "psmux"
+			? "gjc_tmux_owner_isolation_native_session_identity_unavailable"
+			: "gjc_tmux_provider_ambiguous: set GJC_TMUX_COMMAND to a verified native tmux binary",
+	);
+}
+
+function resolveTmuxCommandForRead(env: NodeJS.ProcessEnv): string {
+	const provider = resolveGjcTmuxProvider({ env });
+	if (provider.kind === "ambiguous") throw tmuxProviderError(provider.kind);
+	return provider.command;
+}
+
+function requireNativeTmuxCommand(env: NodeJS.ProcessEnv): string {
+	const provider = resolveGjcTmuxProvider({ env });
+	if (provider.kind !== "native-tmux") throw tmuxProviderError(provider.kind);
+	return provider.command;
+}
+
 function runTmux(args: string[], env: NodeJS.ProcessEnv = process.env): string {
-	const tmuxCommand = resolveGjcTmuxCommand(env);
-	const result = Bun.spawnSync([tmuxCommand, ...args], {
+	const result = Bun.spawnSync([resolveTmuxCommandForRead(env), ...args], {
 		stdout: "pipe",
 		stderr: "pipe",
 		env,
@@ -158,11 +176,12 @@ function runTmux(args: string[], env: NodeJS.ProcessEnv = process.env): string {
 	if (result.exitCode === 0) return result.stdout.toString();
 	throw new Error(result.stderr.toString().trim() || `tmux ${args.join(" ")} failed`);
 }
+
 function normalizeExactTmuxTarget(sessionTarget: string, env: NodeJS.ProcessEnv, kind: "session" | "option"): string {
-	if (sessionTarget.startsWith("$")) return sessionTarget;
-	return kind === "option"
-		? buildGjcTmuxExactOptionTarget(sessionTarget, { env })
-		: buildGjcTmuxExactSessionTarget(sessionTarget, { env });
+	const provider = resolveGjcTmuxProvider({ env });
+	if (provider.kind === "ambiguous") throw tmuxProviderError(provider.kind);
+	if (sessionTarget.startsWith("$") || provider.kind === "psmux") return sessionTarget;
+	return kind === "option" ? `=${sessionTarget}:` : `=${sessionTarget}`;
 }
 
 function readExactSessionPanePids(sessionName: string, env: NodeJS.ProcessEnv): number[] {
@@ -254,8 +273,8 @@ function runListSessions(format: string, env: NodeJS.ProcessEnv = process.env): 
 	// via follow-up show-options calls. Without this fallback gjc session
 	// list / status return an empty list on psmux even when sessions exist.
 	if (lines.length > 0 && !lines[0].includes("\t")) {
-		const binary = resolveGjcTmuxBinary({ env });
-		if (binary.isPsmux) {
+		const provider = resolveGjcTmuxProvider({ env });
+		if (provider.kind === "psmux") {
 			return lines.map(line => {
 				const match = line.match(/^([^:]+):\s*(\d+)\s+windows?\s+\(created\s+([^)]+)\)/);
 				if (!match) return line;
@@ -349,13 +368,13 @@ export function statusGjcTmuxSession(sessionName: string, env: NodeJS.ProcessEnv
 	const session = listGjcTmuxSessions(env).find(candidate => candidate.name === sessionName);
 	if (session) return session;
 	if (listRawTmuxSessionNames(env).includes(sessionName)) {
-		throw new Error(buildGjcTmuxUntaggedSessionError(sessionName, resolveGjcTmuxCommand(env)));
+		throw new Error(buildGjcTmuxUntaggedSessionError(sessionName, "tmux"));
 	}
 	throw new Error(`gjc_tmux_session_not_found:${sessionName}`);
 }
 
 export function createGjcTmuxSession(env: NodeJS.ProcessEnv = process.env): GjcTmuxSessionStatus {
-	const tmuxCommand = resolveGjcTmuxCommand(env);
+	const tmuxCommand = requireNativeTmuxCommand(env);
 	const sessionName = buildGjcTmuxSessionName(env);
 	const cwd = process.cwd();
 	const sessionId = env[GJC_COORDINATOR_SESSION_ID_ENV]?.trim() || sessionName;
@@ -484,8 +503,6 @@ export function createGjcTmuxSession(env: NodeJS.ProcessEnv = process.env): GjcT
 				}
 			}),
 	};
-	if (resolveGjcTmuxBinary({ env }).isPsmux)
-		throw new Error("gjc_tmux_owner_isolation_native_session_identity_unavailable");
 
 	const baseline = captureOwnerGenerationBaselineSync(stateDir, sessionId);
 	const ownerPlan = planTmuxOwnerIsolationSync(
@@ -769,11 +786,11 @@ export function proveGjcTmuxSessionMutationTarget(
 	sessionName: string,
 	env: NodeJS.ProcessEnv = process.env,
 ): ProvenTmuxSessionIdentity {
+	const tmuxCommand = requireNativeTmuxCommand(env);
 	const session = statusGjcTmuxSession(sessionName, env);
 	if (readProfileForExactTarget(session.name, env) !== GJC_TMUX_PROFILE_VALUE)
 		throw new Error(`gjc_tmux_session_not_managed:${sessionName}`);
-	const firstServer = requireSafeTmuxServerForMutation(resolveGjcTmuxCommand(env), env);
-	if (resolveGjcTmuxBinary({ env }).isPsmux) throw new Error(`gjc_tmux_owner_unverifiable:${sessionName}`);
+	const firstServer = requireSafeTmuxServerForMutation(tmuxCommand, env);
 	const nativeSessionId = readNativeTmuxSessionId(session.name, env);
 	if (!nativeSessionId) throw new Error(`gjc_tmux_owner_unverifiable:${sessionName}`);
 	if (
@@ -781,7 +798,7 @@ export function proveGjcTmuxSessionMutationTarget(
 		readProfileForExactTarget(nativeSessionId, env) !== GJC_TMUX_PROFILE_VALUE
 	)
 		throw new Error(`gjc_tmux_owner_changed:${sessionName}`);
-	const finalServer = requireSafeTmuxServerForMutation(resolveGjcTmuxCommand(env), env);
+	const finalServer = requireSafeTmuxServerForMutation(tmuxCommand, env);
 	if (finalServer.pid !== firstServer.pid || finalServer.startTime !== firstServer.startTime)
 		throw new Error(`gjc_tmux_owner_changed:${sessionName}`);
 	return {
@@ -799,7 +816,7 @@ function readProfileForExactTarget(sessionName: string, env: NodeJS.ProcessEnv):
 	// tmux returns just the value; psmux returns `key value`. Strip the
 	// leading key on psmux so the GJC_TMUX_PROFILE_VALUE equality check
 	// against "1" works the same on both.
-	if (raw && resolveGjcTmuxBinary({ env }).isPsmux) {
+	if (raw && resolveGjcTmuxProvider({ env }).kind === "psmux") {
 		const tokens = raw.split(/\s+/).filter(Boolean);
 		return tokens[tokens.length - 1] ?? raw;
 	}
@@ -817,7 +834,7 @@ function readExactOptionForGc(sessionName: string, option: string, env: NodeJS.P
 		// psmux 3.3.0 returns `key value` (or `key "value with space"` for
 		// @gjc-branch etc.). On psmux, parse the last token and strip any
 		// surrounding double quotes so both shapes resolve to the same value.
-		if (resolveGjcTmuxBinary({ env }).isPsmux) {
+		if (resolveGjcTmuxProvider({ env }).kind === "psmux") {
 			// Prefer the last whitespace-separated token. If the value is
 			// quoted, find the matching close-quote and slice.
 			const lastQuote = raw.lastIndexOf('"');
@@ -835,7 +852,7 @@ function readExactOptionForGc(sessionName: string, option: string, env: NodeJS.P
 }
 
 function readNativeTmuxSessionId(sessionTarget: string, env: NodeJS.ProcessEnv): string | undefined {
-	if (resolveGjcTmuxBinary({ env }).isPsmux) return undefined;
+	if (resolveGjcTmuxProvider({ env }).kind !== "native-tmux") return undefined;
 	try {
 		const sessionId = runTmux(
 			["display-message", "-p", "-t", normalizeExactTmuxTarget(sessionTarget, env, "option"), "#{session_id}"],
@@ -913,6 +930,7 @@ export function removeGjcTmuxSession(
 	env: NodeJS.ProcessEnv = process.env,
 	expectedIdentity?: ExpectedGjcTmuxSessionIdentity,
 ): GjcTmuxSessionStatus {
+	const tmuxCommand = requireNativeTmuxCommand(env);
 	const session = statusGjcTmuxSession(sessionName, env);
 	if (session.attached || session.panePids.length > 0) {
 		throw new Error(`gjc_tmux_session_live:${sessionName}`);
@@ -930,7 +948,7 @@ export function removeGjcTmuxSession(
 	if (readProfileForExactTarget(session.name, env) !== GJC_TMUX_PROFILE_VALUE) {
 		throw new Error(`gjc_tmux_session_not_managed:${sessionName}`);
 	}
-	if (resolveGjcTmuxBinary({ env }).isPsmux) throw new Error(`gjc_tmux_owner_unverifiable:${sessionName}`);
+
 	const nativeSessionId = readNativeTmuxSessionId(session.name, env);
 	if (!nativeSessionId) throw new Error(`gjc_tmux_owner_unverifiable:${sessionName}`);
 	if (expectedIdentity && nativeSessionId !== expectedIdentity.nativeSessionId)
@@ -940,13 +958,13 @@ export function removeGjcTmuxSession(
 		readExactOptionForGc(session.name, GJC_TMUX_OWNER_GENERATION_OPTION, env) !== expectedIdentity.ownerGeneration
 	)
 		throw new Error(`gjc_tmux_owner_changed:${sessionName}`);
-	const firstServer = requireSafeTmuxServerForMutation(resolveGjcTmuxCommand(env), env);
+	const firstServer = requireSafeTmuxServerForMutation(tmuxCommand, env);
 	if (
 		readNativeTmuxSessionId(nativeSessionId, env) !== nativeSessionId ||
 		readProfileForExactTarget(nativeSessionId, env) !== GJC_TMUX_PROFILE_VALUE
 	)
 		throw new Error(`gjc_tmux_owner_changed:${sessionName}`);
-	const finalServer = requireSafeTmuxServerForMutation(resolveGjcTmuxCommand(env), env);
+	const finalServer = requireSafeTmuxServerForMutation(tmuxCommand, env);
 	if (finalServer.pid !== firstServer.pid || finalServer.startTime !== firstServer.startTime)
 		throw new Error(`gjc_tmux_owner_changed:${sessionName}`);
 	runGuardedTmuxSessionCommand(
@@ -1022,6 +1040,7 @@ async function requireUnchangedOwnerForCompatibilityCleanup(
 	sessionName: string,
 	nativeSessionId: string,
 	env: NodeJS.ProcessEnv,
+	tmuxCommand: string,
 	identity: ExactOwnerIdentity,
 	initialStateFile: string,
 	initialServer: { pid: number; startTime: string },
@@ -1034,7 +1053,7 @@ async function requireUnchangedOwnerForCompatibilityCleanup(
 			if (readNativeTmuxSessionId(sessionName, env)) throw new Error(`gjc_tmux_owner_changed:${sessionName}`);
 			return;
 		}
-		const currentServer = requireSafeTmuxServerForMutation(resolveGjcTmuxCommand(env), env);
+		const currentServer = requireSafeTmuxServerForMutation(tmuxCommand, env);
 		const panePids = listPanePids(nativeSessionId, env);
 		let currentPaneStartTime: string | null;
 		try {
@@ -1128,7 +1147,7 @@ export async function forceCloseGjcTmuxSession(
 	expectedStateFile?: string,
 	deps: Partial<ForceCloseOwnerDependencies> = {},
 ): Promise<GjcTmuxSessionStatus> {
-	if (resolveGjcTmuxBinary({ env }).isPsmux) throw new Error(`gjc_tmux_owner_unverifiable:${sessionName}`);
+	const tmuxCommand = requireNativeTmuxCommand(env);
 	const session = statusGjcTmuxSession(sessionName, env);
 	if (readProfileForExactTarget(session.name, env) !== GJC_TMUX_PROFILE_VALUE)
 		throw new Error(`gjc_tmux_session_not_managed:${sessionName}`);
@@ -1156,7 +1175,7 @@ export async function forceCloseGjcTmuxSession(
 		throw new Error(`gjc_tmux_owner_identity_mismatch:${sessionName}`);
 	if (identity.generation !== actualGeneration) throw new Error(`gjc_tmux_owner_generation_mismatch:${sessionName}`);
 	if (identity.socketKey !== actualServerKey) throw new Error(`gjc_tmux_owner_server_key_mismatch:${sessionName}`);
-	const initialServer = requireSafeTmuxServerForMutation(resolveGjcTmuxCommand(env), env);
+	const initialServer = requireSafeTmuxServerForMutation(tmuxCommand, env);
 
 	const currentStartTime = await (deps.readProcessStartTime ?? readProcessStartTime)(identity.pid);
 	if (currentStartTime !== identity.startTime) throw new Error("owner_pid_identity_mismatch");
@@ -1189,6 +1208,7 @@ export async function forceCloseGjcTmuxSession(
 					session.name,
 					nativeSessionId,
 					env,
+					tmuxCommand,
 					identity,
 					actualStateFile,
 					initialServer,
@@ -1211,12 +1231,11 @@ export async function forceCloseGjcTmuxSession(
 }
 
 export function attachGjcTmuxSession(sessionName: string, env: NodeJS.ProcessEnv = process.env): never {
-	if (resolveGjcTmuxBinary({ env }).isPsmux) throw new Error(`gjc_tmux_owner_unverifiable:${sessionName}`);
+	const tmuxCommand = requireNativeTmuxCommand(env);
 	const session = statusGjcTmuxSession(sessionName, env);
-	const tmuxCommand = resolveGjcTmuxCommand(env);
 	requireSafeTmuxServerForMutation(tmuxCommand, env);
 	const result = Bun.spawnSync(
-		[tmuxCommand, "attach-session", "-t", buildGjcTmuxExactSessionTarget(session.name, { env })],
+		[tmuxCommand, "attach-session", "-t", normalizeExactTmuxTarget(session.name, env, "session")],
 		{
 			stdin: "inherit",
 			stdout: "inherit",

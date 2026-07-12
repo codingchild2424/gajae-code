@@ -6,6 +6,11 @@
 
 - Added an owner-proof idle session reaper and `gjc_coordinator_stop_session` for ephemeral (delegate-created) coordinator sessions. Termination goes exclusively through the owner-proof `forceCloseGjcTmuxSession` path (pid, native session id, owner generation, server key, and start time all verified before SIGTERM) — never a raw `process.kill`. The reaper binds each close to the persisted runtime-state file, re-validates ephemeral and no-active-turn at kill time under the same per-session mutation lock as delegate reuse, and purges state only on verified termination (#2080).
 - RPC clients can now durably select the machine-global default model and effective thinking level for subsequent messages, while project policy and resumed session history retain precedence.
+- Added fail-closed Windows psmux resolver safety: resolved executable identities classify psmux, native tmux, or ambiguous even when aliases share a generic `tmux 3.3.6` banner; ambiguous semantic/mutating paths emit alias-identity diagnostics, and managed psmux creation refuses without immutable owner identity. Deterministic Linux fake-executable coverage validates resolver branches but is not Windows evidence; an owner-run native Windows canary is required. Existing psmux attachment remains refused until its exact read-only proof passes that final-artifact canary (#2086).
+
+### Changed
+
+- Clarified the `/pet` dependency boundary: terminal capability behavior is owned by #2091, and #2086 capability-dependent feedback waits for #2091's merged pending/settled contract.
 
 ## [0.10.0] - 2026-07-12
 

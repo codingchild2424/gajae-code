@@ -941,6 +941,7 @@ describe("lifecycle control runtime", () => {
 			{
 				...process.env,
 				GJC_TMUX_COMMAND: tmux,
+				GJC_PSMUX_DETECTION: "off",
 				TMUX_CALLS: callsFile,
 				TMUX_SERVER_STATE: serverState,
 				TMUX_SERVER_PID: String(process.pid),
@@ -1004,7 +1005,7 @@ describe("lifecycle control runtime", () => {
 
 		await expect(
 			daemonResumeSession(
-				{ ...process.env, GJC_TMUX_COMMAND: tmux, TMUX_CALLS: callsFile },
+				{ ...process.env, GJC_TMUX_COMMAND: tmux, GJC_PSMUX_DETECTION: "off", TMUX_CALLS: callsFile },
 				{
 					listSessions: () => [liveSession],
 					ownerIsolationProbe: {
@@ -1084,7 +1085,7 @@ describe("lifecycle control runtime", () => {
 		fs.chmodSync(tmux, 0o755);
 		let probeCalls = 0;
 		const result = await daemonSpawnCreate(
-			{ ...process.env, GJC_TMUX_COMMAND: tmux, TMUX_CALLS: callsFile },
+			{ ...process.env, GJC_TMUX_COMMAND: tmux, GJC_PSMUX_DETECTION: "off", TMUX_CALLS: callsFile },
 			{
 				ownerIsolationProbe: {
 					readCallerCgroup: async () => "/gjc-lifecycle-test.scope\n",
@@ -1172,6 +1173,7 @@ describe("lifecycle control runtime", () => {
 					{
 						...process.env,
 						GJC_TMUX_COMMAND: tmux,
+						GJC_PSMUX_DETECTION: "off",
 						TMUX_CALLS: callsFile,
 						GENERATION_FILE: generationFile,
 					},
@@ -1232,7 +1234,7 @@ describe("lifecycle control runtime", () => {
 
 		await expect(
 			daemonSpawnCreate(
-				{ ...process.env, GJC_TMUX_COMMAND: tmux },
+				{ ...process.env, GJC_TMUX_COMMAND: tmux, GJC_PSMUX_DETECTION: "off" },
 				{
 					ownerIsolationProbe: {
 						readCallerCgroup: async () => "/gjc-lifecycle-test.scope\n",
@@ -1277,7 +1279,7 @@ describe("lifecycle control runtime", () => {
 				};
 				await expect(
 					daemonSpawnCreate(
-						{ ...process.env, GJC_TMUX_COMMAND: tmux, TMUX_CALLS: callsFile },
+						{ ...process.env, GJC_TMUX_COMMAND: tmux, GJC_PSMUX_DETECTION: "off", TMUX_CALLS: callsFile },
 						{ ownerIsolationProbe: probe },
 					)(createFrame({ target: { kind: "existing_path", path: project } }), {
 						lifecycleRequestId: `create-${state}`,
@@ -1287,7 +1289,7 @@ describe("lifecycle control runtime", () => {
 				const uncreatedPlainDir = path.join(root, `plain-${state}`);
 				await expect(
 					daemonSpawnCreate(
-						{ ...process.env, GJC_TMUX_COMMAND: tmux, TMUX_CALLS: callsFile },
+						{ ...process.env, GJC_TMUX_COMMAND: tmux, GJC_PSMUX_DETECTION: "off", TMUX_CALLS: callsFile },
 						{ ownerIsolationProbe: probe },
 					)(createFrame({ target: { kind: "plain_dir", path: uncreatedPlainDir } }), {
 						lifecycleRequestId: `plain-${state}`,
@@ -1297,7 +1299,7 @@ describe("lifecycle control runtime", () => {
 				expect(fs.existsSync(uncreatedPlainDir)).toBe(false);
 				await expect(
 					daemonResumeSession(
-						{ ...process.env, GJC_TMUX_COMMAND: tmux, TMUX_CALLS: callsFile },
+						{ ...process.env, GJC_TMUX_COMMAND: tmux, GJC_PSMUX_DETECTION: "off", TMUX_CALLS: callsFile },
 						{ sessionsRoot: root, listSessions: () => [], ownerIsolationProbe: probe },
 					)({ sessionIdOrPrefix: "resume-123" }),
 				).rejects.toThrow(`gjc_lifecycle_owner_server_${state}`);
@@ -1331,7 +1333,7 @@ describe("lifecycle control runtime", () => {
 		try {
 			await expect(
 				daemonSpawnCreate(
-					{ ...process.env, GJC_TMUX_COMMAND: tmux, TMUX_CALLS: callsFile },
+					{ ...process.env, GJC_TMUX_COMMAND: tmux, GJC_PSMUX_DETECTION: "off", TMUX_CALLS: callsFile },
 					{
 						ownerIsolationProbe: {
 							readCallerCgroup: async () => "/gjc-lifecycle-test.scope\n",
@@ -1395,7 +1397,7 @@ describe("lifecycle control runtime", () => {
 		try {
 			await expect(
 				daemonResumeSession(
-					{ ...process.env, GJC_TMUX_COMMAND: tmux, TMUX_CALLS: callsFile },
+					{ ...process.env, GJC_TMUX_COMMAND: tmux, GJC_PSMUX_DETECTION: "off", TMUX_CALLS: callsFile },
 					{
 						sessionsRoot: root,
 						listSessions: () => [],
@@ -1470,6 +1472,43 @@ describe("lifecycle control runtime", () => {
 		}
 	});
 
+	it("rejects an ambiguous tmux provider before create or cold-resume can mutate lifecycle state", async () => {
+		const root = fs.mkdtempSync(path.join(os.tmpdir(), "gjc-lifecycle-ambiguous-tmux-"));
+		const project = path.join(root, "project");
+		const sessions = path.join(root, "sessions");
+		const plain = path.join(root, "plain");
+		fs.mkdirSync(project, { recursive: true });
+		fs.mkdirSync(sessions, { recursive: true });
+		fs.writeFileSync(
+			path.join(sessions, "resume-123.jsonl"),
+			`${JSON.stringify({ id: "resume-123", cwd: project })}\n`,
+		);
+		const env = { ...process.env, GJC_TMUX_COMMAND: path.join(root, "missing-native-tmux") };
+		try {
+			await expect(
+				daemonSpawnCreate(env)(createFrame({ target: { kind: "plain_dir", path: plain } }), {
+					lifecycleRequestId: "ambiguous-create",
+					intendedSessionId: "ambiguous-create",
+				}),
+			).rejects.toThrow("gjc_lifecycle_tmux_provider_ambiguous");
+			let listSessionsCalled = false;
+			await expect(
+				daemonResumeSession(env, {
+					sessionsRoot: root,
+					listSessions: () => {
+						listSessionsCalled = true;
+						return [];
+					},
+				})({ sessionIdOrPrefix: "resume-123" }),
+			).rejects.toThrow("gjc_lifecycle_tmux_provider_ambiguous");
+			expect(listSessionsCalled).toBe(false);
+			expect(fs.existsSync(plain)).toBe(false);
+			expect(fs.existsSync(path.join(project, ".gjc"))).toBe(false);
+		} finally {
+			fs.rmSync(root, { recursive: true, force: true });
+		}
+	});
+
 	it("rejects missing or noisy native receipts with cleanup uncertainty and no generation publication", async () => {
 		const root = fs.mkdtempSync(path.join(os.tmpdir(), "gjc-lifecycle-receipt-"));
 		const project = path.join(root, "project");
@@ -1494,7 +1533,13 @@ describe("lifecycle control runtime", () => {
 				fs.rmSync(calls, { force: true });
 				await expect(
 					daemonSpawnCreate(
-						{ ...process.env, GJC_TMUX_COMMAND: tmux, TMUX_CALLS: calls, RECEIPT: receipt },
+						{
+							...process.env,
+							GJC_TMUX_COMMAND: tmux,
+							GJC_PSMUX_DETECTION: "off",
+							TMUX_CALLS: calls,
+							RECEIPT: receipt,
+						},
 						{
 							ownerIsolationProbe: {
 								readCallerCgroup: async () => "/gjc-lifecycle-test.scope\n",
@@ -1552,6 +1597,7 @@ describe("lifecycle control runtime", () => {
 						{
 							...process.env,
 							GJC_TMUX_COMMAND: tmux,
+							GJC_PSMUX_DETECTION: "off",
 							TMUX_CALLS: calls,
 							KILL_FAIL: cleanup === "kill" ? "1" : "0",
 						},
@@ -1614,7 +1660,7 @@ describe("lifecycle control runtime", () => {
 		try {
 			await expect(
 				daemonSpawnCreate(
-					{ ...process.env, GJC_TMUX_COMMAND: tmux, TMUX_CALLS: calls },
+					{ ...process.env, GJC_TMUX_COMMAND: tmux, GJC_PSMUX_DETECTION: "off", TMUX_CALLS: calls },
 					{
 						ownerIsolationProbe: {
 							readCallerCgroup: async () => "/gjc-lifecycle-test.scope\n",
@@ -1666,7 +1712,7 @@ describe("lifecycle control runtime", () => {
 		try {
 			await expect(
 				daemonSpawnCreate(
-					{ ...process.env, GJC_TMUX_COMMAND: tmux },
+					{ ...process.env, GJC_TMUX_COMMAND: tmux, GJC_PSMUX_DETECTION: "off" },
 					{
 						ownerIsolationProbe: {
 							readCallerCgroup: async () => "/gjc-lifecycle-test.scope\n",

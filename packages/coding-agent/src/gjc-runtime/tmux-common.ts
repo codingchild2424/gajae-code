@@ -55,6 +55,8 @@ export function envDisabled(value: string | undefined): boolean {
  * `psmux`, then `pmux`, then `tmux` and uses the first binary present on PATH.
  * On POSIX the resolver returns `tmux` (the historical default) and only
  * falls through to the platform-aware walker if the caller opts in.
+ * Ambiguous provider evidence throws a stable resolver error rather than
+ * falling through to native-tmux command or target semantics.
  */
 export function resolveGjcTmuxCommand(
 	env: NodeJS.ProcessEnv = process.env,
@@ -63,8 +65,27 @@ export function resolveGjcTmuxCommand(
 	return resolveGjcTmuxBinary({ env, platform }).command;
 }
 
-export type { PsmuxProbe, ResolvedTmuxBinary, ResolveGjcTmuxBinaryOptions } from "./psmux-detect";
-export { clearPsmuxDetectionCache, detectPsmux, probePsmux, resolveGjcTmuxBinary } from "./psmux-detect";
+export type {
+	CanonicalPsmuxBinaryName,
+	ExecutableIdentityResolver,
+	ExecutableResolution,
+	ProviderBanner,
+	ProviderDiagnostic,
+	ProviderDiagnosticCode,
+	ProviderEvidence,
+	ProviderResolution,
+	PsmuxProbe,
+	ResolvedTmuxBinary,
+	ResolveGjcTmuxBinaryOptions,
+	ResolveGjcTmuxProviderOptions,
+} from "./psmux-detect";
+export {
+	clearPsmuxDetectionCache,
+	detectPsmux,
+	probePsmux,
+	resolveGjcTmuxBinary,
+	resolveGjcTmuxProvider,
+} from "./psmux-detect";
 
 /**
  * Build the exact-session target for tmux *option* commands

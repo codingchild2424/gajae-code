@@ -1,4 +1,4 @@
-import { resolveGjcTmuxCommand } from "../gjc-runtime/tmux-common";
+import { resolveGjcTmuxProvider } from "../gjc-runtime/tmux-common";
 
 // tmux copy-mode pads lines to the pane width, so allow trailing spaces before
 // the line end while keeping the match scoped to the standalone `user` label.
@@ -59,7 +59,14 @@ export function scrollTmuxToPreviousUserInput(
 
 	let tmuxCommand: string;
 	try {
-		tmuxCommand = resolveGjcTmuxCommand(env);
+		const provider = resolveGjcTmuxProvider({ env });
+		if (provider.kind === "ambiguous")
+			return {
+				ok: false,
+				reason: "tmux_command_failed",
+				error: "tmux provider is ambiguous; set GJC_TMUX_COMMAND to a verified tmux binary",
+			};
+		tmuxCommand = provider.command;
 	} catch (error) {
 		return {
 			ok: false,

@@ -21,8 +21,7 @@ import {
 import {
 	buildGjcTmuxProfileCommands,
 	buildGjcTmuxSessionSlug,
-	resolveGjcTmuxBinary,
-	resolveGjcTmuxCommand,
+	resolveGjcTmuxProvider,
 } from "../gjc-runtime/tmux-common";
 import {
 	captureOwnerGenerationBaseline,
@@ -237,6 +236,16 @@ export function createRateLimiter(maxPerWindow: number, windowMs: number): (chat
 
 function tmuxSessionNameFor(sessionId: string): string {
 	return `gjc_lc_${sessionId}`;
+}
+
+function requireNativeLifecycleTmuxCommand(env: NodeJS.ProcessEnv): string {
+	const provider = resolveGjcTmuxProvider({ env });
+	if (provider.kind === "native-tmux") return provider.command;
+	throw new Error(
+		provider.kind === "psmux"
+			? "gjc_lifecycle_psmux_unsupported"
+			: "gjc_lifecycle_tmux_provider_ambiguous: set GJC_TMUX_COMMAND to a verified native tmux binary",
+	);
 }
 
 /** Build the `gjc` argv for a create target (existing path / worktree / dir).
@@ -649,9 +658,7 @@ export function daemonSpawnCreate(
 		frame: SessionCreateFrame,
 		ids: { lifecycleRequestId: string; intendedSessionId: string; startupPromptRef?: string },
 	): Promise<CreateEffectResult> => {
-		const tmuxBinary = resolveGjcTmuxBinary({ env });
-		if (tmuxBinary.isPsmux) throw new Error("gjc_lifecycle_psmux_unsupported");
-		const tmux = tmuxBinary.command;
+		const tmux = requireNativeLifecycleTmuxCommand(env);
 		const name = tmuxSessionNameFor(ids.intendedSessionId);
 		const { cwd, args } = buildCreateArgv(frame, ids);
 		const sessionStateFile = lifecycleRuntimeStateFile(cwd, ids.intendedSessionId, name);
@@ -856,8 +863,7 @@ export function daemonResumeSession(
 		sessionIdOrPrefix: string;
 		path?: string;
 	}): Promise<ResumeEffectResult | { ambiguous: ResumeCandidate[] } | { notFound: true }> => {
-		const tmuxBinary = resolveGjcTmuxBinary({ env });
-		if (tmuxBinary.isPsmux) throw new Error("gjc_lifecycle_psmux_unsupported");
+		const tmux = requireNativeLifecycleTmuxCommand(env);
 		const live = (opts.listSessions?.(env) ?? listGjcTmuxSessions(env)).filter(
 			s => s.sessionId === target.sessionIdOrPrefix || s.sessionId?.startsWith(target.sessionIdOrPrefix),
 		);
@@ -869,7 +875,7 @@ export function daemonResumeSession(
 		if (live.length === 1) {
 			const s = live[0]!;
 			await assertLifecycleTmuxServerSafe({
-				tmux: resolveGjcTmuxCommand(env),
+				tmux,
 				env,
 				ownerIsolationProbe: opts.ownerIsolationProbe,
 			});
@@ -907,7 +913,6 @@ export function daemonResumeSession(
 		if (typeof resolvedResumeCwd !== "string" || !resumeCwdStat?.isDirectory()) {
 			throw new Error(`gjc_lifecycle_resume_cwd_unavailable: ${resolvedResumeCwd ?? "(missing)"}`);
 		}
-		const tmux = tmuxBinary.command;
 		const name = tmuxSessionNameFor(resumeId);
 		const sessionStateFile = lifecycleRuntimeStateFile(resolvedResumeCwd, resumeId, name);
 		const stateDir = path.dirname(sessionStateFile);

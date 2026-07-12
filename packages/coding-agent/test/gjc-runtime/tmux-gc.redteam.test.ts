@@ -1,9 +1,14 @@
-import { afterEach, describe, expect, it, spyOn, vi } from "bun:test";
+import { afterEach, beforeEach, describe, expect, it, spyOn, vi } from "bun:test";
 import * as fs from "node:fs/promises";
 import type { GcContext } from "@gajae-code/coding-agent/gjc-runtime/gc-runtime";
+import {
+	__setBinaryResolverForTests,
+	__setExecutableIdentityResolverForTests,
+	clearPsmuxDetectionCache,
+} from "@gajae-code/coding-agent/gjc-runtime/psmux-detect";
 import { tmuxSessionsGcAdapter } from "@gajae-code/coding-agent/gjc-runtime/tmux-gc";
 
-const env = { GJC_TMUX_COMMAND: "tmux-redteam" };
+const env = { GJC_TMUX_COMMAND: "tmux-redteam", GJC_PSMUX_DETECTION: "off" };
 const cwd = "/tmp/gjc-redteam-project";
 
 type SpawnSyncResult = Bun.SyncSubprocess<"pipe", "pipe">;
@@ -64,9 +69,20 @@ function optionValue(cmd: string[], option: string): boolean {
 	return cmd.includes("show-options") && cmd.at(-1) === option;
 }
 
+beforeEach(() => {
+	clearPsmuxDetectionCache();
+	__setBinaryResolverForTests(candidate => (candidate === env.GJC_TMUX_COMMAND ? "/fake/native/tmux-redteam" : null));
+	__setExecutableIdentityResolverForTests(path =>
+		path === "/fake/native/tmux-redteam" ? "native:tmux-redteam" : null,
+	);
+});
+
 describe("tmux GC red-team adversarial safety", () => {
 	afterEach(() => {
 		vi.restoreAllMocks();
+		clearPsmuxDetectionCache();
+		__setBinaryResolverForTests(null);
+		__setExecutableIdentityResolverForTests(null);
 	});
 
 	it("does not prune an attached GJC session even when project path and branch worktree are gone", async () => {

@@ -1,10 +1,11 @@
-import { afterEach, describe, expect, it, spyOn, vi } from "bun:test";
+import { afterEach, beforeEach, describe, expect, it, spyOn, vi } from "bun:test";
 import * as fsSync from "node:fs";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import {
 	__setBinaryResolverForTests,
+	__setExecutableIdentityResolverForTests,
 	clearPsmuxDetectionCache,
 } from "@gajae-code/coding-agent/gjc-runtime/psmux-detect";
 import {
@@ -29,6 +30,15 @@ type SpawnSyncSpy = {
 	mockImplementation(implementation: SpawnSyncCommandMock): void;
 };
 const fixtureDirectories: string[] = [];
+
+function installVerifiedNativeTmuxFixture(): void {
+	__setBinaryResolverForTests(candidate =>
+		candidate === "tmux" || candidate === "tmux-test" ? `/fake/native/${candidate}` : null,
+	);
+	__setExecutableIdentityResolverForTests(resolvedPath =>
+		resolvedPath.startsWith("/fake/native/") ? `native:${resolvedPath}` : null,
+	);
+}
 
 function spawnResult(exitCode: number, stdout: string, stderr = ""): SpawnSyncResult {
 	return {
@@ -62,11 +72,18 @@ function injectSafeMutationProof(): void {
 	__setMutationServerProofForTests(() => undefined);
 }
 
+beforeEach(() => {
+	clearPsmuxDetectionCache();
+	installVerifiedNativeTmuxFixture();
+});
+
 describe("GJC tmux session management", () => {
 	afterEach(async () => {
 		vi.restoreAllMocks();
 		__setCreateOwnerIsolationForTests(null);
 		__setMutationServerProofForTests(null);
+		__setBinaryResolverForTests(null);
+		__setExecutableIdentityResolverForTests(null);
 		await Promise.all(
 			fixtureDirectories.splice(0).map(directory => fs.rm(directory, { recursive: true, force: true })),
 		);
@@ -85,7 +102,7 @@ describe("GJC tmux session management", () => {
 		);
 
 		clearPsmuxDetectionCache();
-		const sessions = listGjcTmuxSessions({ GJC_TMUX_COMMAND: "tmux-test" });
+		const sessions = listGjcTmuxSessions({ GJC_TMUX_COMMAND: "tmux-test", GJC_PSMUX_DETECTION: "off" });
 
 		expect(sessions.map(session => session.name)).toEqual(["gajae_code_abc"]);
 		expect(sessions[0].attached).toBe(false);
@@ -251,6 +268,7 @@ describe("GJC tmux session management", () => {
 	});
 
 	it("diagnoses sessions the multiplexer lists but did not tag with the GJC profile", () => {
+		__setBinaryResolverForTests(candidate => (candidate === "psmux" ? "/fake/psmux" : null));
 		const spawnSyncSpy = spyOn(Bun, "spawnSync") as unknown as SpawnSyncSpy;
 		spawnSyncSpy.mockImplementation((cmd: string[]) => {
 			if (cmd.includes("list-sessions")) {
@@ -339,10 +357,12 @@ describe("GJC tmux session management", () => {
 		expect(calls.at(-1)?.[1]).toBe("if-shell");
 	});
 
-	it("builds psmux-aware targets for session-scoped commands", () => {
+	it("builds provider-aware targets for resolved psmux and native tmux commands", () => {
 		__setBinaryResolverForTests(candidate =>
-			candidate === "psmux" || candidate === "pmux" ? `/fake/${candidate}` : null,
+			candidate === "psmux" || candidate === "pmux" || candidate === "tmux" ? `/fake/${candidate}` : null,
 		);
+		__setExecutableIdentityResolverForTests(path => `identity:${path}`);
+		(spyOn(Bun, "spawnSync") as unknown as SpawnSyncSpy).mockImplementation(() => spawnResult(1, "", "not found"));
 		try {
 			expect(
 				buildGjcTmuxExactSessionTarget("work", {
@@ -361,21 +381,16 @@ describe("GJC tmux session management", () => {
 			).toBe("work");
 		} finally {
 			__setBinaryResolverForTests(null);
+			__setExecutableIdentityResolverForTests(null);
 		}
 	});
 
-	it("drops the tmux `=NAME` exact-session prefix on psmux for option commands", () => {
-		// psmux 3.3.0 rejects the tmux `=NAME` exact-session prefix on
-		// set-option / show-options with "no server running on session '=NAME'",
-		// but tmux 3.6a needs the window-qualified `=NAME:` to resolve the
-		// session for option/display commands. The shared resolver should
-		// pick the right shape for the active multiplexer. Use the
-		// BinaryResolver test seam + GJC_PSMUX_COMMAND override so the
-		// detection layer agrees on the multiplexer identity without
-		// needing a real psmux binary on PATH.
+	it("uses bare targets only for resolved psmux providers", () => {
 		__setBinaryResolverForTests(candidate =>
-			candidate === "psmux" || candidate === "pmux" ? `/fake/${candidate}` : null,
+			candidate === "psmux" || candidate === "pmux" || candidate === "tmux" ? `/fake/${candidate}` : null,
 		);
+		__setExecutableIdentityResolverForTests(path => `identity:${path}`);
+		(spyOn(Bun, "spawnSync") as unknown as SpawnSyncSpy).mockImplementation(() => spawnResult(1, "", "not found"));
 		try {
 			expect(
 				buildGjcTmuxExactOptionTarget("work", {
@@ -394,6 +409,27 @@ describe("GJC tmux session management", () => {
 			).toBe("work");
 		} finally {
 			__setBinaryResolverForTests(null);
+			__setExecutableIdentityResolverForTests(null);
+		}
+	});
+
+	it("fails closed instead of building native exact targets for ambiguous wrappers", () => {
+		const wrapperPath = "/fake/wrapper";
+		__setBinaryResolverForTests(candidate => (candidate === wrapperPath ? wrapperPath : null));
+		__setExecutableIdentityResolverForTests(path => (path === wrapperPath ? "wrapper" : null));
+		const spawnSyncSpy = spyOn(Bun, "spawnSync") as unknown as SpawnSyncSpy;
+		spawnSyncSpy.mockImplementation(() => spawnResult(1, "", "not found"));
+		try {
+			const env = { GJC_TMUX_COMMAND: wrapperPath };
+			expect(() => buildGjcTmuxExactSessionTarget("work", { env })).toThrow(
+				"gjc_tmux_provider_ambiguous:arbitrary_wrapper",
+			);
+			expect(() => buildGjcTmuxExactOptionTarget("work", { env })).toThrow(
+				"gjc_tmux_provider_ambiguous:arbitrary_wrapper",
+			);
+		} finally {
+			__setBinaryResolverForTests(null);
+			__setExecutableIdentityResolverForTests(null);
 		}
 	});
 
@@ -495,7 +531,7 @@ describe("GJC tmux session management", () => {
 					GJC_TMUX_COMMAND: "psmux",
 					GJC_PSMUX_COMMAND: "psmux",
 				}),
-			).toThrow("gjc_tmux_owner_unverifiable:managed");
+			).toThrow("gjc_tmux_owner_isolation_native_session_identity_unavailable");
 			expect(calls.some(cmd => cmd.includes("attach-session"))).toBe(false);
 		} finally {
 			__setBinaryResolverForTests(null);
@@ -675,12 +711,13 @@ describe("GJC tmux session management", () => {
 			}),
 		).toThrow("gjc_tmux_profile_tag_failed_cleanup_failed");
 		expect(calls.filter(command => command[1] === "set-option" || command[1] === "kill-session")).toEqual([]);
-		expect(calls[1]?.slice(0, 6)).toEqual(["tmux", "if-shell", "-t", "$1", "-F", expect.any(String)]);
-		expect(calls[1]?.[5]).toContain("#{pid},1");
-		expect(calls[1]?.[5]).toContain("#{session_id},$1");
-		expect(calls[1]?.[5]).toContain("#{session_name},managed");
-		expect(calls[1]?.[6]).toContain('"@gjc-profile" "1"');
-		expect(calls[1]?.[7]).toBe("display-message -p __gjc_tmux_guarded_mutation_refused__");
+		const guardedMutation = calls.find(command => command[1] === "if-shell");
+		expect(guardedMutation?.slice(0, 6)).toEqual(["tmux", "if-shell", "-t", "$1", "-F", expect.any(String)]);
+		expect(guardedMutation?.[5]).toContain("#{pid},1");
+		expect(guardedMutation?.[5]).toContain("#{session_id},$1");
+		expect(guardedMutation?.[5]).toContain("#{session_name},managed");
+		expect(guardedMutation?.[6]).toContain('"@gjc-profile" "1"');
+		expect(guardedMutation?.[7]).toBe("display-message -p __gjc_tmux_guarded_mutation_refused__");
 	});
 
 	it("rejects psmux force-close before signal or cleanup", async () => {
@@ -699,7 +736,7 @@ describe("GJC tmux session management", () => {
 						cleanupSession,
 					},
 				),
-			).rejects.toThrow("gjc_tmux_owner_unverifiable:managed");
+			).rejects.toThrow("gjc_tmux_owner_isolation_native_session_identity_unavailable");
 			expect(signalTerm).not.toHaveBeenCalled();
 			expect(cleanupSession).not.toHaveBeenCalled();
 		} finally {

@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import {
 	__setBinaryResolverForTests,
+	__setExecutableIdentityResolverForTests,
 	clearPsmuxDetectionCache,
 	detectPsmux,
 	GJC_PSMUX_COMMAND_ENV,
@@ -9,258 +10,379 @@ import {
 	PSMUX_BINARY_NAMES,
 	probePsmux,
 	resolveGjcTmuxBinary,
+	resolveGjcTmuxProvider,
 } from "@gajae-code/coding-agent/gjc-runtime/psmux-detect";
 import { resolveGjcTmuxCommand } from "@gajae-code/coding-agent/gjc-runtime/tmux-common";
 
-function psmuxVersionOutput(): string {
-	return "psmux 3.3.0\n";
+type BinaryFixture = Record<string, string | null | "error">;
+type IdentityFixture = Record<string, string | null | "error">;
+
+function genericTmuxBanner(): string {
+	return "tmux 3.3.6\n";
 }
 
-function tmuxVersionOutput(): string {
-	return "tmux 3.3\n";
+function psmuxVersionBanner(): string {
+	return "psmux 3.3.6\n";
 }
 
-function failingRunner() {
-	return () => ({ exitCode: 1, stdout: "", stderr: "command not found" });
-}
-
-function buildRunner(versionOutput: string | null) {
-	return (_command: string, _args: string[]) => {
-		if (versionOutput === null) return { exitCode: 1, stdout: "", stderr: "missing" };
-		return { exitCode: 0, stdout: versionOutput, stderr: "" };
+function runnerFor(outputByCommand: Record<string, string | null>) {
+	return (command: string, _args: string[]) => {
+		const output = outputByCommand[command];
+		return output === null || output === undefined
+			? { exitCode: 1, stdout: "", stderr: "missing" }
+			: { exitCode: 0, stdout: output, stderr: "" };
 	};
+}
+
+function installFixture(binaries: BinaryFixture, identities: IdentityFixture = {}): void {
+	__setBinaryResolverForTests(candidate => {
+		const result = binaries[candidate];
+		if (result === "error") throw new Error("fixture resolution error");
+		return result ?? null;
+	});
+	__setExecutableIdentityResolverForTests(resolvedPath => {
+		const result = identities[resolvedPath];
+		if (result === "error") throw new Error("fixture identity error");
+		return result ?? null;
+	});
 }
 
 beforeEach(() => {
 	clearPsmuxDetectionCache();
-	// Make the binary resolver a no-op so tests are hermetic and do not
-	// depend on whether psmux / pmux / tmux happen to exist on PATH in the
-	// runner image. Tests that need a resolvable binary opt in by setting the
-	// resolver to a stub that returns a fake path for their candidate names.
-	__setBinaryResolverForTests(candidate =>
-		candidate === "psmux" || candidate === "pmux" || candidate === "tmux" ? `/usr/bin/${candidate}` : null,
+	installFixture(
+		{
+			psmux: "C:\\fake\\psmux.exe",
+			pmux: "C:\\fake\\pmux.exe",
+			tmux: "C:\\fake\\tmux.exe",
+		},
+		{
+			"C:\\fake\\psmux.exe": "psmux-id",
+			"C:\\fake\\pmux.exe": "pmux-id",
+			"C:\\fake\\tmux.exe": "tmux-id",
+		},
 	);
 });
 
 afterEach(() => {
 	clearPsmuxDetectionCache();
 	__setBinaryResolverForTests(null);
+	__setExecutableIdentityResolverForTests(null);
 });
 
 describe("PSMUX_BINARY_NAMES", () => {
 	it("includes psmux, pmux, and tmux so any psmux install resolves", () => {
-		expect(PSMUX_BINARY_NAMES).toContain("psmux");
-		expect(PSMUX_BINARY_NAMES).toContain("pmux");
-		expect(PSMUX_BINARY_NAMES).toContain("tmux");
+		expect(PSMUX_BINARY_NAMES).toEqual(["psmux", "pmux", "tmux"]);
 	});
 });
 
-describe("detectPsmux", () => {
-	it("returns true when the binary reports a psmux version banner", () => {
-		const detected = detectPsmux("psmux", {
-			env: {},
-			runner: buildRunner(psmuxVersionOutput()),
-			force: true,
-		});
-		expect(detected).toBe(true);
-	});
-
-	it("returns false when the binary reports a generic tmux banner", () => {
-		const detected = detectPsmux("psmux", {
-			env: {},
-			runner: buildRunner(tmuxVersionOutput()),
-			force: true,
-		});
-		expect(detected).toBe(false);
-	});
-
-	it("returns false when the probe runner cannot execute the binary", () => {
-		const detected = detectPsmux("nonexistent-fake-tmux-binary-xyz", {
-			env: {},
-			runner: failingRunner(),
-			force: true,
-		});
-		expect(detected).toBe(false);
-	});
-
-	it("honors GJC_PSMUX_DETECTION=off and never reports psmux", () => {
-		const detected = detectPsmux("psmux", {
-			env: { [GJC_PSMUX_DETECTION_ENV]: "off" },
-			runner: buildRunner(psmuxVersionOutput()),
-			force: true,
-		});
-		expect(detected).toBe(false);
-	});
-
-	it("re-probes every call when GJC_PSMUX_FORCE_DETECT is set", () => {
-		let calls = 0;
-		const runner = (_command: string, _args: string[]) => {
-			calls += 1;
-			return { exitCode: 0, stdout: calls === 1 ? "tmux 3.3\n" : "psmux 3.3.0\n", stderr: "" };
-		};
-		detectPsmux("psmux", {
-			env: { [GJC_PSMUX_FORCE_DETECT_ENV]: "1" },
-			runner,
-			force: true,
-		});
-		detectPsmux("psmux", {
-			env: { [GJC_PSMUX_FORCE_DETECT_ENV]: "1" },
-			runner,
-			force: true,
-		});
-		expect(calls).toBeGreaterThanOrEqual(2);
-	});
-
-	it("caches the verdict for repeated identical probes", () => {
-		let calls = 0;
-		const runner = (_command: string, _args: string[]) => {
-			calls += 1;
-			return { exitCode: 0, stdout: "psmux 3.3.0\n", stderr: "" };
-		};
-		// First call: probes and caches. Subsequent calls must not re-probe.
-		detectPsmux("psmux", { env: {}, runner, force: false });
-		const callsAfterFirst = calls;
-		detectPsmux("psmux", { env: {}, runner, force: false });
-		detectPsmux("psmux", { env: {}, runner, force: false });
-		expect(calls).toBe(callsAfterFirst);
-	});
-
-	it("treats an explicit GJC_PSMUX_COMMAND override as authoritative", () => {
-		// Override path must NOT consult the resolver at all; the host binary
-		// resolver can be left as a no-op stub and detection still wins.
-		__setBinaryResolverForTests(() => null);
-		const detected = detectPsmux("psmux", {
-			env: { [GJC_PSMUX_COMMAND_ENV]: "psmux" },
-			runner: failingRunner(),
-			force: true,
-		});
-		expect(detected).toBe(true);
-	});
-});
-
-describe("resolveGjcTmuxBinary", () => {
-	it("returns the explicit GJC_TMUX_COMMAND override when set", () => {
-		const resolved = resolveGjcTmuxBinary({
-			platform: "linux",
-			env: { GJC_TMUX_COMMAND: "/custom/tmux" },
-			runner: failingRunner(),
-		});
-		expect(resolved.command).toBe("/custom/tmux");
-		expect(resolved.viaExplicitOverride).toBe(true);
-		expect(resolved.isPsmux).toBe(false);
-	});
-
-	it("falls back to GJC_TEAM_TMUX_COMMAND when GJC_TMUX_COMMAND is unset", () => {
-		const resolved = resolveGjcTmuxBinary({
-			platform: "linux",
-			env: { GJC_TEAM_TMUX_COMMAND: "team-tmux" },
-			runner: failingRunner(),
-		});
-		expect(resolved.command).toBe("team-tmux");
-		expect(resolved.viaExplicitOverride).toBe(true);
-	});
-
-	it("returns tmux as the POSIX default when no override and no binary on PATH", () => {
-		__setBinaryResolverForTests(() => null);
-		const resolved = resolveGjcTmuxBinary({
-			platform: "linux",
-			env: {},
-			runner: failingRunner(),
-		});
-		expect(resolved.command).toBe("tmux");
-		expect(resolved.viaExplicitOverride).toBe(false);
-		expect(resolved.isPsmux).toBe(false);
-	});
-
-	it("flags the resolved command as psmux when the probe matches", () => {
-		const resolved = resolveGjcTmuxBinary({
-			platform: "linux",
-			env: {},
-			runner: buildRunner(psmuxVersionOutput()),
-		});
-		expect(resolved.isPsmux).toBe(true);
-	});
-
-	it("treats a selected Windows psmux executable as psmux even with a generic tmux banner", () => {
-		const resolved = resolveGjcTmuxBinary({
-			platform: "win32",
-			env: {},
-			runner: buildRunner(tmuxVersionOutput()),
-		});
-		expect(resolved.command).toBe("psmux");
-		expect(resolved.isPsmux).toBe(true);
-	});
-
-	it("treats an explicit Windows psmux path as psmux without relying on the version banner", () => {
-		const resolved = resolveGjcTmuxBinary({
-			platform: "win32",
-			env: { GJC_TEAM_TMUX_COMMAND: "C:\\tools\\psmux.exe" },
-			runner: buildRunner(tmuxVersionOutput()),
-		});
-		expect(resolved.command).toBe("C:\\tools\\psmux.exe");
-		expect(resolved.viaExplicitOverride).toBe(true);
-		expect(resolved.isPsmux).toBe(true);
-	});
-});
-
-describe("probePsmux", () => {
-	it("returns the captured version banner for matched probes", () => {
-		const probe = probePsmux("psmux", {
-			env: {},
-			runner: buildRunner(psmuxVersionOutput()),
-			force: true,
-		});
-		expect(probe.isPsmux).toBe(true);
-		expect(probe.versionOutput).toContain("psmux");
-	});
-
-	it("reports an empty probe when the runner cannot find the binary", () => {
-		const probe = probePsmux("nonexistent-fake-tmux-binary-xyz", {
-			env: {},
-			runner: failingRunner(),
-			force: true,
-		});
-		expect(probe.isPsmux).toBe(false);
-		expect(probe.versionOutput).toBe("");
-	});
-});
-
-describe("resolveGjcTmuxCommand (shared session/team resolver)", () => {
-	it("returns psmux on native Windows when psmux resolves and tmux.exe alias does not", () => {
-		// Reproduces the case the review flagged: a Windows host with psmux
-		// installed but no tmux.exe alias on PATH. The shared resolver must
-		// pick psmux so gjc session ... and gjc team ... talk to the same
-		// multiplexer that gjc --tmux just created.
-		__setBinaryResolverForTests(candidate =>
-			candidate === "psmux" || candidate === "pmux"
-				? `C:\\Users\\runner\\AppData\\Local\\Microsoft\\WinGet\\Links\\${candidate}.exe`
-				: null,
+describe("resolveGjcTmuxProvider", () => {
+	it("linux-host-fake-win32: classifies psmux.exe and tmux.exe aliases with generic tmux 3.3.6 banners by executable identity", () => {
+		const psmuxPath = "C:\\links\\psmux.exe";
+		const tmuxPath = "C:\\links\\tmux.exe";
+		installFixture(
+			{
+				psmux: psmuxPath,
+				pmux: null,
+				[psmuxPath]: psmuxPath,
+				[tmuxPath]: tmuxPath,
+			},
+			{ [psmuxPath]: "same-psmux-executable", [tmuxPath]: "same-psmux-executable" },
 		);
-		const command = resolveGjcTmuxCommand({}, "win32");
-		expect(command).toBe("psmux");
+		const runner = runnerFor({ [psmuxPath]: genericTmuxBanner(), [tmuxPath]: genericTmuxBanner() });
+
+		for (const command of [psmuxPath, tmuxPath]) {
+			const result = resolveGjcTmuxProvider({
+				platform: "win32",
+				env: { GJC_TMUX_COMMAND: command },
+				runner,
+			});
+			expect(result.kind).toBe("psmux");
+			if (result.kind !== "ambiguous") expect(result.evidence.banner).toBe("generic");
+		}
 	});
 
-	it("returns pmux on native Windows when only pmux resolves", () => {
-		__setBinaryResolverForTests(candidate => (candidate === "pmux" ? `/usr/bin/${candidate}` : null));
-		const command = resolveGjcTmuxCommand({}, "win32");
-		expect(command).toBe("pmux");
+	it("linux-host-fake-win32: classifies distinct generic tmux.exe identity as native tmux", () => {
+		const tmuxPath = "C:\\native\\tmux.exe";
+		const psmuxPath = "C:\\psmux\\psmux.exe";
+		const pmuxPath = "C:\\psmux\\pmux.exe";
+		installFixture(
+			{ [tmuxPath]: tmuxPath, psmux: psmuxPath, pmux: pmuxPath },
+			{ [tmuxPath]: "native-tmux", [psmuxPath]: "psmux", [pmuxPath]: "pmux" },
+		);
+
+		const result = resolveGjcTmuxProvider({
+			platform: "win32",
+			env: { GJC_TMUX_COMMAND: tmuxPath },
+			runner: runnerFor({ [tmuxPath]: genericTmuxBanner() }),
+		});
+		expect(result.kind).toBe("native-tmux");
 	});
 
-	it("returns tmux.exe on native Windows when only the tmux alias resolves", () => {
-		__setBinaryResolverForTests(candidate => (candidate === "tmux" ? `/usr/bin/${candidate}` : null));
-		const command = resolveGjcTmuxCommand({}, "win32");
-		expect(command).toBe("tmux");
+	it("linux-host-fake-win32: treats both cleanly absent canonical companions as native tmux", () => {
+		const tmuxPath = "C:\\native\\tmux.exe";
+		installFixture({ [tmuxPath]: tmuxPath, psmux: null, pmux: null }, { [tmuxPath]: "native-tmux" });
+
+		const result = resolveGjcTmuxProvider({
+			platform: "win32",
+			env: { GJC_TMUX_COMMAND: tmuxPath },
+			runner: runnerFor({ [tmuxPath]: genericTmuxBanner() }),
+		});
+		expect(result.kind).toBe("native-tmux");
 	});
 
-	it("honors GJC_TMUX_COMMAND override on every platform", () => {
-		__setBinaryResolverForTests(() => null);
-		const command = resolveGjcTmuxCommand({ GJC_TMUX_COMMAND: "psmux" }, "win32");
-		expect(command).toBe("psmux");
+	it("linux-host-fake-win32: fails closed when a generic tmux banner lacks selected executable identity", () => {
+		const tmuxPath = "C:\\native\\tmux.exe";
+		installFixture({ [tmuxPath]: tmuxPath, psmux: null, pmux: null }, { [tmuxPath]: null });
+
+		const result = resolveGjcTmuxProvider({
+			platform: "win32",
+			env: { GJC_TMUX_COMMAND: tmuxPath },
+			runner: runnerFor({ [tmuxPath]: genericTmuxBanner() }),
+		});
+		expect(result).toMatchObject({ kind: "ambiguous", diagnostic: { code: "selected_identity_unresolved" } });
 	});
 
-	it("falls back to literal tmux on POSIX when no binary resolves", () => {
-		__setBinaryResolverForTests(() => null);
-		const command = resolveGjcTmuxCommand({}, "linux");
-		expect(command).toBe("tmux");
+	it("linux-host-fake-win32: fails closed when a resolved canonical companion lacks executable identity", () => {
+		const tmuxPath = "C:\\native\\tmux.exe";
+		const psmuxPath = "C:\\psmux\\psmux.exe";
+		installFixture(
+			{ [tmuxPath]: tmuxPath, psmux: psmuxPath, pmux: null },
+			{ [tmuxPath]: "native", [psmuxPath]: null },
+		);
+
+		const result = resolveGjcTmuxProvider({
+			platform: "win32",
+			env: { GJC_TMUX_COMMAND: tmuxPath },
+			runner: runnerFor({ [tmuxPath]: genericTmuxBanner() }),
+		});
+		expect(result).toMatchObject({ kind: "ambiguous", diagnostic: { code: "companion_identity_unresolved" } });
+	});
+
+	it("linux-host-fake-win32: fails closed when a canonical companion resolution errors", () => {
+		const tmuxPath = "C:\\native\\tmux.exe";
+		installFixture({ [tmuxPath]: tmuxPath, psmux: "error", pmux: null }, { [tmuxPath]: "native-tmux" });
+
+		const result = resolveGjcTmuxProvider({
+			platform: "win32",
+			env: { GJC_TMUX_COMMAND: tmuxPath },
+			runner: runnerFor({ [tmuxPath]: genericTmuxBanner() }),
+		});
+		expect(result).toMatchObject({ kind: "ambiguous", diagnostic: { code: "companion_resolution_error" } });
+	});
+
+	it("linux-host-fake-win32: fails closed when canonical companions conflict", () => {
+		const tmuxPath = "C:\\links\\tmux.exe";
+		const psmuxPath = "C:\\links\\psmux.exe";
+		const pmuxPath = "C:\\native\\pmux.exe";
+		installFixture(
+			{ [tmuxPath]: tmuxPath, psmux: psmuxPath, pmux: pmuxPath },
+			{ [tmuxPath]: "psmux-alias", [psmuxPath]: "psmux-alias", [pmuxPath]: "other" },
+		);
+
+		const result = resolveGjcTmuxProvider({
+			platform: "win32",
+			env: { GJC_TMUX_COMMAND: tmuxPath },
+			runner: runnerFor({ [tmuxPath]: genericTmuxBanner() }),
+		});
+		expect(result).toMatchObject({ kind: "ambiguous", diagnostic: { code: "companion_identity_conflict" } });
+	});
+
+	it("linux-host-fake-win32: gives a unique psmux marker precedence over unresolved companion identity evidence", () => {
+		const wrapperPath = "C:\\tools\\wrapper.exe";
+		installFixture(
+			{ [wrapperPath]: wrapperPath, psmux: "C:\\psmux\\psmux.exe", pmux: null },
+			{ [wrapperPath]: null, "C:\\psmux\\psmux.exe": null },
+		);
+
+		const result = resolveGjcTmuxProvider({
+			platform: "win32",
+			env: { GJC_TMUX_COMMAND: wrapperPath },
+			runner: runnerFor({ [wrapperPath]: psmuxVersionBanner() }),
+		});
+		expect(result.kind).toBe("psmux");
+	});
+
+	it("linux-host-fake-win32: fails closed for an arbitrary generic-banner wrapper", () => {
+		const wrapperPath = "C:\\tools\\launch-gjc-tmux.cmd";
+		installFixture({ [wrapperPath]: wrapperPath, psmux: null, pmux: null }, { [wrapperPath]: "wrapper" });
+
+		const result = resolveGjcTmuxProvider({
+			platform: "win32",
+			env: { GJC_TMUX_COMMAND: wrapperPath },
+			runner: runnerFor({ [wrapperPath]: genericTmuxBanner() }),
+		});
+		expect(result).toMatchObject({ kind: "ambiguous", diagnostic: { code: "arbitrary_wrapper" } });
+	});
+
+	it("linux-host-fake-win32: accepts an explicit canonical native tmux path", () => {
+		const tmuxPath = "C:\\tools\\tmux.exe";
+		installFixture({ [tmuxPath]: tmuxPath, psmux: null, pmux: null }, { [tmuxPath]: "native" });
+
+		const result = resolveGjcTmuxProvider({
+			platform: "win32",
+			env: { GJC_TMUX_COMMAND: tmuxPath },
+			runner: runnerFor({ [tmuxPath]: genericTmuxBanner() }),
+		});
+		expect(result).toMatchObject({ kind: "native-tmux", command: tmuxPath, viaExplicitOverride: true });
+	});
+
+	it("linux-host-fake-win32: accepts a lexical GJC_PSMUX_COMMAND match after both paths resolve", () => {
+		const psmuxPath = "C:\\tools\\psmux.exe";
+		installFixture({ psmux: psmuxPath, pmux: null }, { [psmuxPath]: null });
+
+		const result = resolveGjcTmuxProvider({
+			platform: "win32",
+			env: { GJC_TMUX_COMMAND: "psmux", [GJC_PSMUX_COMMAND_ENV]: "psmux" },
+			runner: runnerFor({ [psmuxPath]: genericTmuxBanner() }),
+		});
+		expect(result.kind).toBe("psmux");
+	});
+
+	it("linux-host-fake-win32: accepts a resolved-identity GJC_PSMUX_COMMAND match", () => {
+		const tmuxPath = "C:\\links\\tmux.exe";
+		const psmuxPath = "C:\\links\\psmux.exe";
+		installFixture({ tmux: tmuxPath, psmux: psmuxPath, pmux: null }, { [tmuxPath]: "shared", [psmuxPath]: "shared" });
+
+		const result = resolveGjcTmuxProvider({
+			platform: "win32",
+			env: { GJC_TMUX_COMMAND: "tmux", [GJC_PSMUX_COMMAND_ENV]: "psmux" },
+			runner: runnerFor({ [tmuxPath]: genericTmuxBanner() }),
+		});
+		expect(result.kind).toBe("psmux");
+	});
+
+	it("linux-host-fake-win32: fails closed for a conflicting GJC_PSMUX_COMMAND identity", () => {
+		const tmuxPath = "C:\\native\\tmux.exe";
+		const psmuxPath = "C:\\psmux\\psmux.exe";
+		installFixture({ tmux: tmuxPath, psmux: psmuxPath, pmux: null }, { [tmuxPath]: "native", [psmuxPath]: "psmux" });
+
+		const result = resolveGjcTmuxProvider({
+			platform: "win32",
+			env: { GJC_TMUX_COMMAND: "tmux", [GJC_PSMUX_COMMAND_ENV]: "psmux" },
+			runner: runnerFor({ [tmuxPath]: genericTmuxBanner() }),
+		});
+		expect(result).toMatchObject({ kind: "ambiguous", diagnostic: { code: "psmux_override_conflict" } });
+	});
+
+	it("linux-host-fake-win32: fails closed for an unresolved GJC_PSMUX_COMMAND override", () => {
+		const tmuxPath = "C:\\native\\tmux.exe";
+		installFixture({ tmux: tmuxPath, psmux: null, pmux: null }, { [tmuxPath]: "native" });
+
+		const result = resolveGjcTmuxProvider({
+			platform: "win32",
+			env: { GJC_TMUX_COMMAND: "tmux", [GJC_PSMUX_COMMAND_ENV]: "psmux" },
+			runner: runnerFor({ [tmuxPath]: genericTmuxBanner() }),
+		});
+		expect(result).toMatchObject({ kind: "ambiguous", diagnostic: { code: "psmux_override_unresolved" } });
+	});
+
+	it("linux-host-fake-win32: detection off skips psmux auto-selection and rejects explicit contradictions", () => {
+		const psmuxPath = "C:\\tools\\psmux.exe";
+		const tmuxPath = "C:\\tools\\tmux.exe";
+		installFixture({ psmux: psmuxPath, tmux: tmuxPath, pmux: null }, { [psmuxPath]: "psmux", [tmuxPath]: "tmux" });
+		const runner = runnerFor({ [tmuxPath]: genericTmuxBanner(), [psmuxPath]: genericTmuxBanner() });
+
+		const auto = resolveGjcTmuxProvider({
+			platform: "win32",
+			env: { [GJC_PSMUX_DETECTION_ENV]: "off" },
+			runner,
+		});
+		expect(auto).toMatchObject({ kind: "native-tmux", command: "tmux" });
+
+		const contradiction = resolveGjcTmuxProvider({
+			platform: "win32",
+			env: { GJC_TMUX_COMMAND: "psmux", [GJC_PSMUX_DETECTION_ENV]: "off" },
+			runner,
+		});
+		expect(contradiction).toMatchObject({ kind: "ambiguous", diagnostic: { code: "detection_disabled_conflict" } });
+
+		const markerConflict = resolveGjcTmuxProvider({
+			platform: "win32",
+			env: { GJC_TMUX_COMMAND: "tmux", [GJC_PSMUX_DETECTION_ENV]: "off" },
+			runner: runnerFor({ [tmuxPath]: psmuxVersionBanner() }),
+			force: true,
+		});
+		expect(markerConflict).toMatchObject({ kind: "ambiguous", diagnostic: { code: "detection_disabled_conflict" } });
+	});
+
+	it("changes the cached classification when companion identity evidence changes", () => {
+		const tmuxPath = "/fake/tmux";
+		const psmuxPath = "/fake/psmux";
+		let psmuxPresent = false;
+		let runnerCalls = 0;
+		__setBinaryResolverForTests(candidate => {
+			if (candidate === "tmux") return tmuxPath;
+			if (candidate === "psmux") return psmuxPresent ? psmuxPath : null;
+			return null;
+		});
+		__setExecutableIdentityResolverForTests(path => (path === tmuxPath || path === psmuxPath ? "shared" : null));
+		const runner = (command: string, _args: string[]) => {
+			runnerCalls += 1;
+			return { exitCode: 0, stdout: command === tmuxPath ? genericTmuxBanner() : "", stderr: "" };
+		};
+
+		expect(resolveGjcTmuxProvider({ env: { GJC_TMUX_COMMAND: "tmux" }, runner }).kind).toBe("native-tmux");
+		psmuxPresent = true;
+		expect(resolveGjcTmuxProvider({ env: { GJC_TMUX_COMMAND: "tmux" }, runner }).kind).toBe("psmux");
+		expect(runnerCalls).toBe(1);
+	});
+
+	it("force re-probes selected version output and bypasses both caches", () => {
+		const tmuxPath = "/fake/tmux";
+		let runnerCalls = 0;
+		installFixture({ tmux: tmuxPath, psmux: null, pmux: null }, { [tmuxPath]: "native" });
+		const runner = (_command: string, _args: string[]) => {
+			runnerCalls += 1;
+			return { exitCode: 0, stdout: runnerCalls === 1 ? genericTmuxBanner() : psmuxVersionBanner(), stderr: "" };
+		};
+
+		expect(resolveGjcTmuxProvider({ env: { GJC_TMUX_COMMAND: "tmux" }, runner }).kind).toBe("native-tmux");
+		expect(
+			resolveGjcTmuxProvider({
+				env: { GJC_TMUX_COMMAND: "tmux", [GJC_PSMUX_FORCE_DETECT_ENV]: "1" },
+				runner,
+			}).kind,
+		).toBe("psmux");
+		expect(runnerCalls).toBe(2);
+	});
+
+	it("linux-host-fake-win32: returns a bounded sanitized diagnostic for an unresolved selected command", () => {
+		const command = "C:\\private\\token\nwrapper.exe";
+		installFixture({ [command]: null });
+
+		const result = resolveGjcTmuxProvider({ platform: "win32", env: { GJC_TMUX_COMMAND: command } });
+		expect(result).toMatchObject({ kind: "ambiguous", diagnostic: { code: "selected_command_unresolved" } });
+		if (result.kind === "ambiguous") {
+			expect(result.diagnostic.detail).not.toContain("\n");
+			expect(result.diagnostic.detail.length).toBeLessThanOrEqual(160);
+		}
+	});
+
+	it("preserves the native POSIX literal tmux fallback when no executable resolves", () => {
+		installFixture({ tmux: null, psmux: null, pmux: null });
+
+		const result = resolveGjcTmuxBinary({ platform: "linux", env: {}, runner: runnerFor({}) });
+		expect(result).toMatchObject({ kind: "native-tmux", command: "tmux", isPsmux: false });
+		expect(resolveGjcTmuxCommand({}, "linux")).toBe("tmux");
+	});
+});
+
+describe("compatibility probes", () => {
+	it("returns a positive psmux boolean only after resolved provider classification", () => {
+		const psmuxPath = "/fake/psmux";
+		installFixture({ psmux: psmuxPath, pmux: null }, { [psmuxPath]: "psmux" });
+		const runner = runnerFor({ [psmuxPath]: genericTmuxBanner() });
+
+		expect(detectPsmux("psmux", { env: {}, runner })).toBe(true);
+		expect(probePsmux("psmux", { env: {}, runner }).isPsmux).toBe(true);
+	});
+
+	it("throws rather than mapping arbitrary wrapper ambiguity to a false psmux boolean", () => {
+		const wrapperPath = "/fake/wrapper";
+		installFixture({ [wrapperPath]: wrapperPath, psmux: null, pmux: null }, { [wrapperPath]: "wrapper" });
+
+		expect(() =>
+			detectPsmux(wrapperPath, { env: {}, runner: runnerFor({ [wrapperPath]: genericTmuxBanner() }) }),
+		).toThrow("gjc_tmux_provider_ambiguous:arbitrary_wrapper");
 	});
 });

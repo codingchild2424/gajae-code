@@ -5,6 +5,7 @@ import * as path from "node:path";
 import { VERSION } from "@gajae-code/utils/dirs";
 import { safeStderrWrite } from "@gajae-code/utils/safe-stderr";
 import type { Args } from "../cli/args";
+import { resolveGjcTmuxProvider } from "./psmux-detect";
 import { tmuxRuntimeSessionPath } from "./session-layout";
 import {
 	GJC_COORDINATOR_SESSION_ID_ENV,
@@ -26,8 +27,6 @@ import {
 	GJC_TMUX_PROFILE_ENV,
 	GJC_TMUX_SESSION_PREFIX,
 	type GjcTmuxProfileCommand,
-	resolveGjcTmuxBinary,
-	resolveGjcTmuxCommand,
 } from "./tmux-common";
 import {
 	captureOwnerGenerationBaselineSync,
@@ -44,6 +43,7 @@ import {
 	findGjcTmuxSessionByName,
 	findGjcTmuxSessionByScope,
 	type GjcTmuxSessionStatus,
+	type ProvenTmuxSessionIdentity,
 	proveGjcTmuxSessionMutationTarget,
 } from "./tmux-sessions";
 
@@ -61,7 +61,6 @@ export const GJC_TMUX_LAUNCHED_ENV = "GJC_TMUX_LAUNCHED";
 export const GJC_LAUNCH_POLICY_ENV = "GJC_LAUNCH_POLICY";
 export const GJC_TMUX_WINDOW_LABEL_MAX_WIDTH = 48;
 
-const WINDOWS_PSMUX_ATTACH_RETRY_DELAY_MS = 100;
 const TERMINAL_TITLE_CONTROL_CHARS = /[\u0000-\u001f\u007f-\u009f]/g;
 
 type LaunchPolicy = "direct" | "tmux";
@@ -127,7 +126,8 @@ export interface TmuxSpawnOptions {
 	stdinLine?: string;
 }
 
-export interface TmuxLaunchPlan {
+export interface NativeManagedCreatePlan {
+	kind: "native-managed-create";
 	tmuxCommand: string;
 	sessionName: string;
 	cwd: string;
@@ -147,9 +147,35 @@ export interface TmuxLaunchPlan {
 	createdSessionId?: string;
 	/** Safe server identity proven immediately after creation. */
 	createdServerIdentity?: { pid: number; startTime: string };
-	isPsmux: boolean;
 	platform: NodeJS.Platform;
 }
+interface NonNativeLaunchPlanFields {
+	/** Non-native variants intentionally expose no managed-creation capability. */
+	sessionName?: never;
+	innerCommand?: never;
+	newSessionArgs?: never;
+	initialSize?: never;
+	branch?: never;
+	project?: never;
+	sessionId?: never;
+	sessionStateFile?: never;
+}
+
+export interface PsmuxRefusedPlan extends NonNativeLaunchPlanFields {
+	kind: "psmux-refused";
+	tmuxCommand: string;
+	cwd: string;
+	platform: NodeJS.Platform;
+}
+
+export interface AmbiguousRefusedPlan extends NonNativeLaunchPlanFields {
+	kind: "ambiguous-refused";
+	cwd: string;
+	platform: NodeJS.Platform;
+	diagnostic: { code: string; detail: string };
+}
+
+export type TmuxLaunchPlan = NativeManagedCreatePlan | PsmuxRefusedPlan | AmbiguousRefusedPlan;
 
 function explicitTmuxSessionName(env: NodeJS.ProcessEnv): string | undefined {
 	return env.GJC_TMUX_SESSION?.trim() || undefined;
@@ -275,9 +301,13 @@ function formatTmuxLaunchDiagnostic(stage: string, stderr?: string): string {
 	const suffix = detail ? ` ${detail}` : "";
 	return `gjc --tmux failed after creating tmux session: ${stage}.${suffix}\n`;
 }
-
-function failedRetryDiagnostic(retry: TmuxSpawnResult, retryProbe: TmuxSpawnResult): string | undefined {
-	return retry.exitCode !== 0 ? retry.stderr : retryProbe.stderr;
+function formatAmbiguousTmuxProviderDiagnostic(diagnostic: { code: string; detail: string }): string {
+	const detail = sanitizeTmuxDiagnostic(diagnostic.detail);
+	const suffix = detail ? ` ${detail}` : "";
+	return (
+		`gjc --tmux cannot safely select a tmux provider (${diagnostic.code}).${suffix} ` +
+		"Set GJC_TMUX_COMMAND to a resolved native tmux executable or set GJC_PSMUX_COMMAND to the selected psmux executable.\n"
+	);
 }
 
 function isExplicitTmuxRequest(context: TmuxLaunchContext): boolean {
@@ -616,15 +646,19 @@ function renameExistingTmuxWindowIfNeeded(context: TmuxLaunchContext): void {
 	if (!env.TMUX || env[GJC_TMUX_LAUNCHED_ENV] === "1") return;
 	if (parseLaunchPolicy(env) === "direct") return;
 
-	// Note: Windows is intentionally allowed here. Psmux supports
-	// `rename-window` and we want the leader window to inherit the
-	// sanitized project-branch title even on native Windows, where
-	// gjc --tmux runs through PowerShell to a psmux backend.
-
 	const tty = context.tty ?? { stdin: Boolean(process.stdin.isTTY), stdout: Boolean(process.stdout.isTTY) };
 	if (!isInteractiveRootLaunch(context.parsed, tty)) return;
 
-	const tmuxCommand = resolveGjcTmuxCommand(env);
+	const provider = resolveGjcTmuxProvider({ platform: context.platform, env });
+	if (provider.kind === "ambiguous") {
+		(context.diagnosticWriter ?? safeStderrWrite)(formatAmbiguousTmuxProviderDiagnostic(provider.diagnostic));
+		return;
+	}
+	// Psmux does not have a managed-owner identity. Preserve an ambient psmux
+	// session rather than renaming it through a launch path that cannot prove
+	// ownership.
+	if (provider.kind === "psmux") return;
+	const tmuxCommand = provider.command;
 	const tmuxAvailable = context.tmuxAvailable ?? Bun.which(tmuxCommand) !== null;
 	if (!tmuxAvailable) return;
 
@@ -657,15 +691,15 @@ function readCurrentBranch(cwd: string): string | null {
 	}
 }
 
-function createdSessionTarget(plan: TmuxLaunchPlan): string {
+function createdSessionTarget(plan: NativeManagedCreatePlan): string {
 	return plan.createdSessionId ?? plan.sessionName;
 }
 
-function createdSessionExactTarget(plan: TmuxLaunchPlan, env: NodeJS.ProcessEnv): string {
+function createdSessionExactTarget(plan: NativeManagedCreatePlan, env: NodeJS.ProcessEnv): string {
 	return plan.createdSessionId ?? buildGjcTmuxExactSessionTarget(plan.sessionName, { env });
 }
 
-function createdSessionOptionTarget(plan: TmuxLaunchPlan, env: NodeJS.ProcessEnv): string {
+function createdSessionOptionTarget(plan: NativeManagedCreatePlan, env: NodeJS.ProcessEnv): string {
 	// Native tmux assigns `$N` atomically during creation. Keep that immutable
 	// identity (with its required empty-window suffix) for every later option
 	// mutation; a reusable session name could resolve to a different session.
@@ -674,7 +708,7 @@ function createdSessionOptionTarget(plan: TmuxLaunchPlan, env: NodeJS.ProcessEnv
 }
 
 function cleanupCreatedTmuxSession(
-	plan: TmuxLaunchPlan,
+	plan: NativeManagedCreatePlan,
 	spawnSync: TmuxSpawnSync,
 	options: TmuxSpawnOptions,
 	probe: OwnerIsolationProbeSync,
@@ -701,7 +735,7 @@ function cleanupCreatedTmuxSession(
 }
 
 function cleanupCreatedTmuxSessionAfterFailure(
-	plan: TmuxLaunchPlan,
+	plan: NativeManagedCreatePlan,
 	spawnSync: TmuxSpawnSync,
 	options: TmuxSpawnOptions,
 	probe: OwnerIsolationProbeSync,
@@ -715,12 +749,12 @@ function cleanupCreatedTmuxSessionAfterFailure(
 }
 
 function isCreatedTmuxSessionIdentityStable(
-	plan: TmuxLaunchPlan,
+	plan: NativeManagedCreatePlan,
 	spawnSync: TmuxSpawnSync,
 	options: TmuxSpawnOptions,
 	probe: OwnerIsolationProbeSync,
 ): boolean {
-	if (plan.isPsmux || !plan.createdSessionId || !plan.createdServerIdentity) return false;
+	if (!plan.createdSessionId || !plan.createdServerIdentity) return false;
 	try {
 		const before = probe.probeServer(plan.tmuxCommand);
 		if (
@@ -749,21 +783,6 @@ function isCreatedTmuxSessionIdentityStable(
 function isTmuxAttachDisconnectError(result: TmuxSpawnResult): boolean {
 	if (result.signalCode === "SIGHUP") return true;
 	return /\b(?:EIO|input\/output error)\b/i.test(result.stderr ?? "");
-}
-function isWindowsPsmuxAttachConnectionRefused(plan: TmuxLaunchPlan, result: TmuxSpawnResult): boolean {
-	if (plan.platform !== "win32" || !plan.isPsmux) return false;
-	return /\bos error 10061\b/i.test(result.stderr ?? "");
-}
-
-function isWindowsPsmuxMissingSessionRegistrationRace(
-	plan: TmuxLaunchPlan,
-	result: { exitCode?: number | null; stderr?: string },
-): boolean {
-	if (plan.platform !== "win32" || !plan.isPsmux || result.exitCode === 0) return false;
-	return result.stderr?.trim() === `psmux: can't find session '=${plan.sessionName}' (no server running)`;
-}
-function waitForWindowsPsmuxAttachRetry(): void {
-	Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, WINDOWS_PSMUX_ATTACH_RETRY_DELAY_MS);
 }
 function normalizeTmuxTerminalDimension(value: number | undefined): number | undefined {
 	if (value === undefined || !Number.isSafeInteger(value) || value <= 0) return undefined;
@@ -808,38 +827,20 @@ function buildTmuxNewSessionSizeArgs(size: TmuxTerminalSize | undefined): string
 	return size ? ["-x", String(size.columns), "-y", String(size.rows)] : [];
 }
 
-// Ensure the freshly created window fits the terminal that ultimately attaches.
-// `new-session` already starts the window (and the inner TUI) at the caller's
-// captured `-x/-y` size; this step governs what happens on `attach-session`.
-//
-// On native tmux we must NOT reassert with `resize-window`: that command flips
-// the window's `window-size` option to `manual`, pinning it to the capture-time
-// dimensions and stopping `attach-session` from resizing the window to the real
-// client. When the attaching terminal is larger than the capture — e.g. a GUI
-// terminal that reports a smaller size before it finishes sizing — the pinned
-// window stays small and tmux paints the uncovered client area with `·` fill
-// (the "window smaller than client" symptom). Keeping `window-size` on `latest`
-// lets tmux size the window to the attaching client (status line included).
-//
-// psmux (Windows) does not share tmux's `window-size` semantics, so preserve the
-// historical explicit `resize-window` reassert there rather than sending an
-// option its server may reject and echo into the user's pane.
+// Keep the freshly created native tmux window in automatic sizing mode so
+// attach-session fits it to the actual client rather than pinning the initial
+// detached dimensions.
 function ensureCreatedTmuxWindowTracksCallerTerminal(
-	plan: TmuxLaunchPlan,
+	plan: NativeManagedCreatePlan,
 	spawnSync: TmuxSpawnSync,
 	options: TmuxSpawnOptions,
 ): void {
 	if (!plan.initialSize) return;
-	const target = createdSessionOptionTarget(plan, options.env);
-	if (plan.isPsmux) {
-		spawnSync(
-			plan.tmuxCommand,
-			["resize-window", "-t", target, "-x", String(plan.initialSize.columns), "-y", String(plan.initialSize.rows)],
-			options,
-		);
-		return;
-	}
-	spawnSync(plan.tmuxCommand, ["set-window-option", "-t", target, "window-size", "latest"], options);
+	spawnSync(
+		plan.tmuxCommand,
+		["set-window-option", "-t", createdSessionOptionTarget(plan, options.env), "window-size", "latest"],
+		options,
+	);
 }
 
 export function buildDefaultTmuxLaunchPlan(context: TmuxLaunchContext): TmuxLaunchPlan | undefined {
@@ -859,26 +860,17 @@ export function buildDefaultTmuxLaunchPlan(context: TmuxLaunchContext): TmuxLaun
 	const cwd = context.cwd ?? process.cwd();
 	const branch = context.worktreeBranch ?? context.currentBranch ?? readCurrentBranch(cwd);
 	const project = context.project ?? cwd;
-	const sessionName = buildGjcTmuxSessionName(env, { branch });
-	// Pick the most appropriate tmux binary for this platform. On native Windows
-	// the resolver walks psmux / pmux / tmux and uses the first one present on
-	// PATH, so the default `gjc --tmux` flow lands on a real multiplexer even
-	// without an explicit GJC_TMUX_COMMAND override.
-	const resolvedBinary = resolveGjcTmuxBinary({ platform, env });
-	const tmuxCommand = resolvedBinary.command;
-	const sessionId = env[GJC_COORDINATOR_SESSION_ID_ENV]?.trim() || sessionName;
-	// The session ROOT is keyed by the active GJC session (GJC_SESSION_ID), NOT the
-	// coordinator/tmux identity. Fall back to the coordinator id only for standalone
-	// tmux launches with no GJC session context.
-	const gjcSessionId = env.GJC_SESSION_ID?.trim() || sessionId;
-	const sessionStateFile =
-		env[GJC_COORDINATOR_SESSION_STATE_FILE_ENV]?.trim() ||
-		tmuxRuntimeSessionPath(cwd, gjcSessionId, buildGjcTmuxSessionSlug(sessionName));
+	const provider = resolveGjcTmuxProvider({ platform, env });
+	if (provider.kind === "ambiguous") {
+		return { kind: "ambiguous-refused", cwd, platform, diagnostic: provider.diagnostic };
+	}
+	const tmuxCommand = provider.command;
 	const tmuxAvailable = context.tmuxAvailable ?? Bun.which(tmuxCommand) !== null;
 	if (!tmuxAvailable) {
 		(context.diagnosticWriter ?? safeStderrWrite)(formatTmuxUnavailableDiagnostic(platform));
 		return undefined;
 	}
+	if (provider.kind === "psmux") return { kind: "psmux-refused", tmuxCommand, cwd, platform };
 	const existingSessionName = allowsExistingTmuxAttach(context.parsed, env)
 		? "existingBranchSessionName" in context
 			? (context.existingBranchSessionName ?? undefined)
@@ -888,6 +880,16 @@ export function buildDefaultTmuxLaunchPlan(context: TmuxLaunchContext): TmuxLaun
 					branch,
 				})
 		: undefined;
+
+	const sessionName = buildGjcTmuxSessionName(env, { branch });
+	const sessionId = env[GJC_COORDINATOR_SESSION_ID_ENV]?.trim() || sessionName;
+	// The session ROOT is keyed by the active GJC session (GJC_SESSION_ID), NOT the
+	// coordinator/tmux identity. Fall back to the coordinator id only for standalone
+	// tmux launches with no GJC session context.
+	const gjcSessionId = env.GJC_SESSION_ID?.trim() || sessionId;
+	const sessionStateFile =
+		env[GJC_COORDINATOR_SESSION_STATE_FILE_ENV]?.trim() ||
+		tmuxRuntimeSessionPath(cwd, gjcSessionId, buildGjcTmuxSessionSlug(sessionName));
 	const innerCommand = buildInnerCommand(
 		{
 			cwd,
@@ -896,10 +898,6 @@ export function buildDefaultTmuxLaunchPlan(context: TmuxLaunchContext): TmuxLaun
 			extraEnv: {
 				[GJC_COORDINATOR_SESSION_ID_ENV]: sessionId,
 				[GJC_COORDINATOR_SESSION_STATE_FILE_ENV]: sessionStateFile,
-				// Carry the GJC-managed session name into the child so `gjc team`
-				// can target the correct leader session by name. Under psmux on
-				// Windows the inherited TMUX_PANE can resolve to the wrong/default
-				// session, which would split/send workers into the wrong session.
 				[GJC_TMUX_ACTIVE_SESSION_ENV]: sessionName,
 			},
 			tmuxExitMarkerPath: tmuxExitMarkerPath(sessionStateFile),
@@ -912,8 +910,8 @@ export function buildDefaultTmuxLaunchPlan(context: TmuxLaunchContext): TmuxLaun
 		(context.tmuxAvailable === undefined ? readTmuxStatusLineCount(tmuxCommand, cwd, env) : 0);
 	const initialSize = resolveCallerTmuxTerminalSize(tty, tmuxStatusLines);
 	return {
+		kind: "native-managed-create",
 		tmuxCommand,
-		isPsmux: resolvedBinary.isPsmux,
 		platform,
 		sessionName,
 		cwd,
@@ -926,7 +924,9 @@ export function buildDefaultTmuxLaunchPlan(context: TmuxLaunchContext): TmuxLaun
 			sessionName,
 			"-c",
 			cwd,
-			...(resolvedBinary.isPsmux ? [] : ["-P", "-F", "#{session_id}"]),
+			"-P",
+			"-F",
+			"#{session_id}",
 			innerCommand,
 		],
 		initialSize,
@@ -938,14 +938,13 @@ export function buildDefaultTmuxLaunchPlan(context: TmuxLaunchContext): TmuxLaun
 	};
 }
 
-function prepareManagedOwnerLifecycle(plan: TmuxLaunchPlan, context: TmuxLaunchContext): void {
+function prepareManagedOwnerLifecycle(plan: NativeManagedCreatePlan, context: TmuxLaunchContext): void {
 	if (plan.ownerGeneration) return;
 	const sessionId = plan.sessionId ?? plan.sessionName;
 	const stateDir = path.dirname(plan.sessionStateFile ?? path.join(plan.cwd, ".gjc", "runtime"));
 	const generation = crypto.randomUUID();
 	// Stage the generation in the child command. It becomes current only after
 	// immutable creation proof and ownership tagging complete.
-
 	plan.ownerGeneration = generation;
 	const innerCommand = buildInnerCommand(
 		{
@@ -995,7 +994,7 @@ function defaultSpawnSync(command: string, args: string[], options: TmuxSpawnOpt
 }
 
 function defaultOwnerIsolationProbe(
-	plan: TmuxLaunchPlan,
+	plan: NativeManagedCreatePlan,
 	env: NodeJS.ProcessEnv,
 	spawn: TmuxSpawnSync,
 	callerCgroupReader?: () => string | null,
@@ -1090,7 +1089,7 @@ function defaultOwnerIsolationProbe(
 }
 
 function createIsolatedTmuxSession(
-	plan: TmuxLaunchPlan,
+	plan: NativeManagedCreatePlan,
 	spawn: TmuxSpawnSync,
 	options: TmuxSpawnOptions,
 	diagnostic: (message: string) => void,
@@ -1124,10 +1123,8 @@ function createIsolatedTmuxSession(
 				stdin: stdinLine ? "pipe" : options.stdin,
 				stdinLine,
 			});
-			if (!plan.isPsmux) {
-				const nativeSessionId = executed.stdout?.trim();
-				if (/^\$\d+$/.test(nativeSessionId ?? "")) plan.createdSessionId = nativeSessionId;
-			}
+			const nativeSessionId = executed.stdout?.trim();
+			if (/^\$\d+$/.test(nativeSessionId ?? "")) plan.createdSessionId = nativeSessionId;
 			return { exitCode: executed.exitCode, stdout: executed.stdout };
 		},
 		probeServer: probe.probeServer,
@@ -1146,7 +1143,7 @@ function createIsolatedTmuxSession(
 		diagnostic(`tmux owner isolation failed: ${outcome.code}`);
 		return { exitCode: 1, stderr: outcome.diagnostic };
 	}
-	if (!plan.isPsmux && outcome.native_session_id) plan.createdSessionId = outcome.native_session_id;
+	if (outcome.native_session_id) plan.createdSessionId = outcome.native_session_id;
 	plan.createdServerIdentity = { pid: outcome.server_pid, startTime: outcome.server_start_time };
 	return executed ?? { exitCode: 1, stderr: "tmux owner isolation did not execute" };
 }
@@ -1171,28 +1168,20 @@ function emitOptionalProfileDiagnostics(profile: GjcTmuxProfileResult, diagnosti
 
 export function launchDefaultTmuxIfNeeded(context: TmuxLaunchContext): boolean {
 	const env = context.env ?? process.env;
-	// Planning performs only applicability checks. It must precede both the ambient
-	// window rename and provider refusal so inapplicable root launches reach main
-	// unchanged, while unsupported managed launches fail before any tmux mutation.
+	const diagnostic = context.diagnosticWriter ?? safeStderrWrite;
 	const plan = buildDefaultTmuxLaunchPlan(context);
-	if (plan?.isPsmux) {
-		(context.diagnosticWriter ?? safeStderrWrite)(
-			"psmux cannot provide immutable owner identity; refusing managed session creation.\n",
-		);
-		throw new Error("gjc_tmux_owner_isolation_native_session_identity_unavailable");
-	}
-	// Direct launches inside an ambient tmux session retain their existing title
-	// behavior, but only after managed-launch applicability was ruled out.
-	renameExistingTmuxWindowIfNeeded(context);
 	if (!plan) {
-		const env = context.env ?? process.env;
+		// Direct launches inside an ambient native tmux session retain their
+		// existing title behavior. Psmux and ambiguous providers are preserved.
+		renameExistingTmuxWindowIfNeeded(context);
 		const tty = context.tty ?? {
 			stdin: Boolean(process.stdin.isTTY),
 			stdout: Boolean(process.stdout.isTTY),
 		};
 		const platform = context.platform ?? process.platform;
-		const tmuxCommand = resolveGjcTmuxBinary({ platform, env }).command;
-		const tmuxAvailable = context.tmuxAvailable ?? Bun.which(tmuxCommand) !== null;
+		const provider = resolveGjcTmuxProvider({ platform, env });
+		const tmuxAvailable =
+			provider.kind === "ambiguous" ? false : (context.tmuxAvailable ?? Bun.which(provider.command) !== null);
 		if (
 			isExplicitTmuxRequest(context) &&
 			parseLaunchPolicy(env) !== "direct" &&
@@ -1204,28 +1193,25 @@ export function launchDefaultTmuxIfNeeded(context: TmuxLaunchContext): boolean {
 			return true;
 		return false;
 	}
+	if (plan.kind === "ambiguous-refused") {
+		diagnostic(formatAmbiguousTmuxProviderDiagnostic(plan.diagnostic));
+		return true;
+	}
+	if (plan.kind === "psmux-refused") {
+		diagnostic("psmux cannot provide immutable owner identity; refusing managed session creation.\n");
+		throw new Error("gjc_tmux_owner_isolation_native_session_identity_unavailable");
+	}
 
 	const rawSpawnSync = context.spawnSync ?? defaultSpawnSync;
 	const options: TmuxSpawnOptions = {
 		cwd: plan.cwd,
 		env,
-
 		stdin: "inherit",
 		stdout: "inherit",
 		stderr: "inherit",
 	};
-	const ownerIsolationProbe =
-		context.ownerIsolationProbe ?? defaultOwnerIsolationProbe(plan, env, rawSpawnSync, context.callerCgroupReader);
 	const spawnSync = rawSpawnSync;
 	const attachOptions: TmuxSpawnOptions = { ...options };
-	// Psmux is rejected before planning any tmux mutation, including an ambient
-	// TMUX window rename. Keep this defense in depth guard for future plan seams.
-	if (plan.isPsmux) {
-		(context.diagnosticWriter ?? safeStderrWrite)(
-			"psmux cannot provide immutable owner identity; refusing managed session creation.\n",
-		);
-		throw new Error("gjc_tmux_owner_isolation_native_session_identity_unavailable");
-	}
 	const controlOptions: TmuxSpawnOptions = {
 		...options,
 		stdin: "pipe",
@@ -1233,18 +1219,12 @@ export function launchDefaultTmuxIfNeeded(context: TmuxLaunchContext): boolean {
 		stderr: "pipe",
 		captureStderr: true,
 	};
-	// has-session / new-session retry / profile-tagging probe share these
-	// pipe-stdio options. Only attach-session inherits the interactive terminal.
-	const probeOptions: TmuxSpawnOptions = {
-		...controlOptions,
-	};
-	// new-session needs pipe stdio (not inherit) because the user terminal must
-	// remain untouched until attach-session takes over. Inheriting psmux's
-	// stdout/stderr for new-session can corrupt the terminal state or race with
-	// attach-session on Windows, where psmux 3.3.0/3.3.6's server can die if it
-	// sees the controlling TTY in an inconsistent state mid-spawn. Capturing
-	// both streams also gives the diagnostic writer the full error detail when
-	// new-session itself fails.
+
+	const ownerIsolationProbe =
+		context.ownerIsolationProbe ?? defaultOwnerIsolationProbe(plan, env, rawSpawnSync, context.callerCgroupReader);
+	const probeOptions: TmuxSpawnOptions = { ...controlOptions };
+	// new-session needs pipe stdio because the user terminal must remain untouched
+	// until the final attach-session takes over.
 	const newSessionOptions: TmuxSpawnOptions = {
 		...options,
 		stdin: "pipe",
@@ -1252,7 +1232,6 @@ export function launchDefaultTmuxIfNeeded(context: TmuxLaunchContext): boolean {
 		stderr: "pipe",
 		captureStderr: true,
 	};
-
 	const windowTitle = buildGjcTmuxWindowTitle(plan.project ?? plan.cwd, plan.branch);
 	const rootTerminalTitle = shouldSetGjcTmuxRootTerminalTitle(context.parsed, env)
 		? buildGjcTmuxRootTerminalTitle(plan.project ?? plan.cwd, plan.branch)
@@ -1278,7 +1257,7 @@ export function launchDefaultTmuxIfNeeded(context: TmuxLaunchContext): boolean {
 
 	if (plan.attachSessionName) {
 		let existingTarget: string;
-		let existingProof: ReturnType<typeof proveGjcTmuxSessionMutationTarget> | undefined;
+		let existingProof: ProvenTmuxSessionIdentity | undefined;
 		if (plan.platform !== "linux") {
 			existingTarget = buildGjcTmuxExactSessionTarget(plan.attachSessionName, { env });
 		} else {
@@ -1286,24 +1265,21 @@ export function launchDefaultTmuxIfNeeded(context: TmuxLaunchContext): boolean {
 				existingProof = proveGjcTmuxSessionMutationTarget(plan.attachSessionName, env);
 				existingTarget = existingProof.nativeSessionId;
 			} catch {
-				(context.diagnosticWriter ?? safeStderrWrite)(
-					"tmux existing session proof failed; preserving session without mutation.\n",
-				);
+				diagnostic("tmux existing session proof failed; preserving session without mutation.\n");
 				return true;
 			}
 		}
-		if (!plan.isPsmux)
-			applyGjcTmuxRootTerminalTitleProfile({
-				tmuxCommand: plan.tmuxCommand,
-				target:
-					plan.platform === "linux" && existingTarget.startsWith("$")
-						? `${existingTarget}:`
-						: buildGjcTmuxExactOptionTarget(plan.attachSessionName, { env }),
-				sessionName: plan.attachSessionName,
-				title: rootTerminalTitle,
-				spawnSync,
-				options: controlOptions,
-			});
+		applyGjcTmuxRootTerminalTitleProfile({
+			tmuxCommand: plan.tmuxCommand,
+			target:
+				plan.platform === "linux" && existingTarget.startsWith("$")
+					? `${existingTarget}:`
+					: buildGjcTmuxExactOptionTarget(plan.attachSessionName, { env }),
+			sessionName: plan.attachSessionName,
+			title: rootTerminalTitle,
+			spawnSync,
+			options: controlOptions,
+		});
 		if (plan.platform === "linux") {
 			try {
 				const proof = proveGjcTmuxSessionMutationTarget(plan.attachSessionName, env);
@@ -1315,9 +1291,7 @@ export function launchDefaultTmuxIfNeeded(context: TmuxLaunchContext): boolean {
 				)
 					throw new Error("tmux_session_identity_changed");
 			} catch {
-				(context.diagnosticWriter ?? safeStderrWrite)(
-					"tmux existing session proof failed; preserving session without mutation.\n",
-				);
+				diagnostic("tmux existing session proof failed; preserving session without mutation.\n");
 				return true;
 			}
 		}
@@ -1327,138 +1301,43 @@ export function launchDefaultTmuxIfNeeded(context: TmuxLaunchContext): boolean {
 	try {
 		prepareManagedOwnerLifecycle(plan, context);
 	} catch (error) {
-		(context.diagnosticWriter ?? safeStderrWrite)(`tmux owner lifecycle publication failed: ${String(error)}`);
+		diagnostic(`tmux owner lifecycle publication failed: ${String(error)}`);
 		return true;
 	}
 	if (!plan.sessionId || !plan.sessionStateFile || !plan.ownerGeneration || !plan.tmuxCommand) {
-		(context.diagnosticWriter ?? safeStderrWrite)("tmux required ownership metadata was unavailable");
+		diagnostic("tmux required ownership metadata was unavailable");
 		return true;
 	}
-	const created = createIsolatedTmuxSession(
-		plan,
-		rawSpawnSync,
-		newSessionOptions,
-		context.diagnosticWriter ?? safeStderrWrite,
-		ownerIsolationProbe,
-	);
-	if (created.exitCode === 0 && !plan.isPsmux && !plan.createdSessionId) {
+	const created = createIsolatedTmuxSession(plan, rawSpawnSync, newSessionOptions, diagnostic, ownerIsolationProbe);
+	if (created.exitCode === 0 && !plan.createdSessionId) {
 		// Native tmux must atomically disclose its immutable `$N` identity. Do not
 		// downgrade to the reusable session name or mutate the unidentified session.
-		(context.diagnosticWriter ?? safeStderrWrite)(
+		diagnostic(
 			"gjc --tmux failed after creating tmux session: native session identity was unavailable; preserving session for recovery.\n",
 		);
 		return true;
 	}
 	if (created.exitCode === 0) {
-		// psmux on Windows can return before it registers its new session. Retry
-		// only its documented missing-session registration race; other failed
-		// proofs are preserved without cleanup or a second creation attempt.
-		const probeResult = probeHasSession();
-		if (probeResult.exitCode !== 0) {
-			if (!isWindowsPsmuxMissingSessionRegistrationRace(plan, probeResult)) {
-				(context.diagnosticWriter ?? safeStderrWrite)(
-					formatTmuxLaunchDiagnostic("session registration probe failed", probeResult.stderr),
-				);
-				return true;
-			}
-			const retry = createIsolatedTmuxSession(
-				plan,
-				rawSpawnSync,
-				newSessionOptions,
-				context.diagnosticWriter ?? safeStderrWrite,
-				ownerIsolationProbe,
-			);
-			const retryProbe = probeHasSession();
-			if (retry.exitCode !== 0 || retryProbe.exitCode !== 0) {
-				(context.diagnosticWriter ?? safeStderrWrite)(
-					formatTmuxLaunchDiagnostic(
-						"new-session retry failed after missing session",
-						failedRetryDiagnostic(retry, retryProbe),
-					),
-				);
-				cleanupCreatedTmuxSessionAfterFailure(
-					plan,
-					spawnSync,
-					options,
-					ownerIsolationProbe,
-					new Error("new-session retry failed after missing session"),
-				);
-
-				return true;
-			}
+		const registrationProbe = probeHasSession();
+		if (registrationProbe.exitCode !== 0) {
+			diagnostic(formatTmuxLaunchDiagnostic("session registration probe failed", registrationProbe.stderr));
+			return true;
 		}
+
 		if (!isCreatedTmuxSessionIdentityStable(plan, spawnSync, controlOptions, ownerIsolationProbe)) {
-			(context.diagnosticWriter ?? safeStderrWrite)(
-				"tmux created session proof failed; preserving session without mutation.\n",
-			);
+			diagnostic("tmux created session proof failed; preserving session without mutation.\n");
 			return true;
 		}
 		renameTmuxWindow(plan.tmuxCommand, windowTitle, spawnSync, controlOptions, createdSessionExactTarget(plan, env));
 		const profile = applyGjcTmuxProfile(buildProfileInputs());
-		// If the @gjc-profile ownership write failed, the cause can be
-		// either (a) a real psmux persistence-tag rejection (e.g.
-		// unsupported option on this server), or (b) the same new-session
-		// registration race above — psmux returned 0 but the server died
-		// before registering, so the follow-up set-option failed with
-		// "can't find session". Distinguish the two: re-probe; if the
-		// session is genuinely missing, retry new-session and re-apply the
-		// profile. Otherwise, surface the persistence-tag failure.
 		const ownershipFailure = requiredProfileFailure(profile);
-		emitOptionalProfileDiagnostics(profile, context.diagnosticWriter ?? safeStderrWrite);
+		emitOptionalProfileDiagnostics(profile, diagnostic);
 		if (ownershipFailure) {
-			const probeAfterOwnership = probeHasSession();
-			if (
-				!isWindowsPsmuxMissingSessionRegistrationRace(plan, ownershipFailure) ||
-				!isWindowsPsmuxMissingSessionRegistrationRace(plan, probeAfterOwnership)
-			) {
-				(context.diagnosticWriter ?? safeStderrWrite)(
-					formatTmuxLaunchDiagnostic("profile tagging failed", ownershipFailure.stderr),
-				);
-				return true;
-			}
-			const retry = createIsolatedTmuxSession(
-				plan,
-				rawSpawnSync,
-				newSessionOptions,
-				context.diagnosticWriter ?? safeStderrWrite,
-				ownerIsolationProbe,
-			);
-			const retryProbe = probeHasSession();
-			if (retry.exitCode !== 0 || retryProbe.exitCode !== 0) {
-				cleanupCreatedTmuxSessionAfterFailure(
-					plan,
-					spawnSync,
-					options,
-					ownerIsolationProbe,
-					new Error("new-session retry failed after ownership failure"),
-				);
-
-				(context.diagnosticWriter ?? safeStderrWrite)(
-					formatTmuxLaunchDiagnostic(
-						"new-session retry failed after ownership failure",
-						failedRetryDiagnostic(retry, retryProbe),
-					),
-				);
-				return true;
-			}
-			const retryProfile = applyGjcTmuxProfile(buildProfileInputs());
-			const retryOwnershipFailure = requiredProfileFailure(retryProfile);
-			emitOptionalProfileDiagnostics(retryProfile, context.diagnosticWriter ?? safeStderrWrite);
-			if (retryOwnershipFailure) {
-				cleanupCreatedTmuxSessionAfterFailure(
-					plan,
-					spawnSync,
-					options,
-					ownerIsolationProbe,
-					new Error("profile tagging failed after retry"),
-				);
-
-				(context.diagnosticWriter ?? safeStderrWrite)(
-					formatTmuxLaunchDiagnostic("profile tagging failed after retry", retryOwnershipFailure.stderr),
-				);
-				return true;
-			}
-			// Recovery succeeded via retry — fall through to attach-session below.
+			// Preserve the native control-plane confirmation before reporting a
+			// required ownership-tag failure; it remains read-only.
+			void probeHasSession();
+			diagnostic(formatTmuxLaunchDiagnostic("profile tagging failed", ownershipFailure.stderr));
+			return true;
 		}
 		ensureCreatedTmuxWindowTracksCallerTerminal(plan, spawnSync, controlOptions);
 		applyGjcTmuxRootTerminalTitleProfile({
@@ -1472,175 +1351,50 @@ export function launchDefaultTmuxIfNeeded(context: TmuxLaunchContext): boolean {
 	}
 	const probeWarning = detectCorruptedGjcWrapper();
 	if (created.exitCode !== 0) {
-		// The new-session spawn failed. Surface the captured stderr so the
-		// user sees the actual psmux rejection (e.g. "cannot create session:
-		// server is shutting down") instead of a silent exit. The wrapper
-		// probe gives the user a deterministic hint when the silent-exit
-		// symptom is actually caused by a corrupted gjc.cmd / gjc.bat on
-		// PATH (a 194MB PE-binary at the wrapper path produces cmd.exe
-		// hangs that look like a tmux/psmux failure from the user's seat).
-		const stderr = created.stderr;
 		const suffix = probeWarning ? ` Wrapper warning: ${probeWarning}` : "";
-		(context.diagnosticWriter ?? safeStderrWrite)(formatTmuxLaunchDiagnostic("new-session failed", stderr) + suffix);
+		diagnostic(formatTmuxLaunchDiagnostic("new-session failed", created.stderr) + suffix);
 		return true;
 	}
 	if (!isCreatedTmuxSessionIdentityStable(plan, spawnSync, controlOptions, ownerIsolationProbe)) {
-		(context.diagnosticWriter ?? safeStderrWrite)(
-			"tmux created session proof failed; preserving session without attach.\n",
-		);
+		diagnostic("tmux created session proof failed; preserving session without attach.\n");
 		return true;
 	}
 	try {
 		replaceOwnerGenerationSync(
-			path.dirname(plan.sessionStateFile!),
-			plan.sessionId!,
-			plan.ownerGeneration!,
+			path.dirname(plan.sessionStateFile),
+			plan.sessionId,
+			plan.ownerGeneration,
 			plan.ownerGenerationBaseline!,
 		);
 	} catch (error) {
 		const publicationError = error instanceof Error ? error : new Error(String(error));
 		cleanupCreatedTmuxSessionAfterFailure(plan, spawnSync, options, ownerIsolationProbe, publicationError);
-		(context.diagnosticWriter ?? safeStderrWrite)(`tmux owner lifecycle publication failed: ${String(error)}`);
+		diagnostic(`tmux owner lifecycle publication failed: ${String(error)}`);
 		return true;
 	}
 	if (!isCreatedTmuxSessionIdentityStable(plan, spawnSync, controlOptions, ownerIsolationProbe)) {
-		(context.diagnosticWriter ?? safeStderrWrite)(
-			"tmux created session proof failed after lifecycle publication; preserving session without attach.\n",
-		);
+		diagnostic("tmux created session proof failed after lifecycle publication; preserving session without attach.\n");
 		return true;
 	}
-	// attach-session needs PTY inherit for the user-facing attach; keep it unchanged.
 	const attached = attachCreatedSession();
 	if (attached.exitCode === 0) return true;
 	if (isTmuxAttachDisconnectError(attached)) {
-		(context.diagnosticWriter ?? safeStderrWrite)(formatTmuxLaunchDiagnostic("attach disconnected", attached.stderr));
+		diagnostic(formatTmuxLaunchDiagnostic("attach disconnected", attached.stderr));
 		return true;
 	}
-	if (isWindowsPsmuxAttachConnectionRefused(plan, attached)) {
-		waitForWindowsPsmuxAttachRetry();
-		const probeAfterAttach = probeHasSession();
-		if (probeAfterAttach.exitCode === 0) {
-			const retryAttached = attachCreatedSession();
-			if (retryAttached.exitCode === 0) return true;
-			if (isTmuxAttachDisconnectError(retryAttached)) {
-				(context.diagnosticWriter ?? safeStderrWrite)(
-					formatTmuxLaunchDiagnostic("attach disconnected", retryAttached.stderr),
-				);
-				return true;
-			}
-			cleanupCreatedTmuxSessionAfterFailure(
-				plan,
-				spawnSync,
-				options,
-				ownerIsolationProbe,
-				new Error("attach retry failed"),
-			);
-
-			(context.diagnosticWriter ?? safeStderrWrite)(
-				formatTmuxLaunchDiagnostic("attach retry failed", retryAttached.stderr),
-			);
-			return true;
-		} else {
-			if (!isWindowsPsmuxMissingSessionRegistrationRace(plan, probeAfterAttach)) {
-				(context.diagnosticWriter ?? safeStderrWrite)(
-					formatTmuxLaunchDiagnostic("attach recovery probe failed", probeAfterAttach.stderr),
-				);
-				return true;
-			}
-			const retry = createIsolatedTmuxSession(
-				plan,
-				rawSpawnSync,
-				newSessionOptions,
-				context.diagnosticWriter ?? safeStderrWrite,
-				ownerIsolationProbe,
-			);
-			const retryProbe = probeHasSession();
-			if (retry.exitCode === 0 && retryProbe.exitCode === 0) {
-				renameTmuxWindow(
-					plan.tmuxCommand,
-					windowTitle,
-					spawnSync,
-					controlOptions,
-					createdSessionExactTarget(plan, env),
-				);
-				const retryProfile = applyGjcTmuxProfile(buildProfileInputs());
-				const retryOwnershipFailure = requiredProfileFailure(retryProfile);
-				emitOptionalProfileDiagnostics(retryProfile, context.diagnosticWriter ?? safeStderrWrite);
-				if (retryOwnershipFailure) {
-					cleanupCreatedTmuxSessionAfterFailure(
-						plan,
-						spawnSync,
-						options,
-						ownerIsolationProbe,
-						new Error("profile tagging failed after retry"),
-					);
-
-					(context.diagnosticWriter ?? safeStderrWrite)(
-						formatTmuxLaunchDiagnostic("profile tagging failed after retry", retryOwnershipFailure.stderr),
-					);
-					return true;
-				}
-				ensureCreatedTmuxWindowTracksCallerTerminal(plan, spawnSync, controlOptions);
-				applyGjcTmuxRootTerminalTitleProfile({
-					tmuxCommand: plan.tmuxCommand,
-					target: createdSessionOptionTarget(plan, env),
-					sessionName: plan.sessionName,
-					title: rootTerminalTitle,
-					spawnSync,
-					options: controlOptions,
-				});
-				const retryAttached = attachCreatedSession();
-				if (retryAttached.exitCode === 0) return true;
-				if (isTmuxAttachDisconnectError(retryAttached)) {
-					(context.diagnosticWriter ?? safeStderrWrite)(
-						formatTmuxLaunchDiagnostic("attach disconnected", retryAttached.stderr),
-					);
-					return true;
-				}
-				cleanupCreatedTmuxSessionAfterFailure(
-					plan,
-					spawnSync,
-					options,
-					ownerIsolationProbe,
-					new Error("attach failed after recovery"),
-				);
-
-				(context.diagnosticWriter ?? safeStderrWrite)(
-					formatTmuxLaunchDiagnostic("attach failed after recovery", retryAttached.stderr),
-				);
-				return true;
-			}
-			cleanupCreatedTmuxSessionAfterFailure(
-				plan,
-				spawnSync,
-				options,
-				ownerIsolationProbe,
-				new Error("attach recovery recreate failed"),
-			);
-
-			const recoveryFailure = retry.exitCode !== 0 ? retry.stderr : retryProbe.stderr;
-			(context.diagnosticWriter ?? safeStderrWrite)(
-				formatTmuxLaunchDiagnostic("attach recovery recreate failed", recoveryFailure),
-			);
-			return true;
-		}
-	}
-	// Closing an SSH/Windows Terminal tab can make `tmux attach-session`
-	// exit with code 1 and no captured stderr while the tmux server correctly
-	// keeps the just-created session alive. Preserve that live session so the
-	// user can reattach instead of treating the parent client teardown as a
-	// launch failure.
+	// Closing an SSH/Windows Terminal tab can make `tmux attach-session` exit
+	// with code 1 and no captured stderr while the tmux server correctly keeps
+	// the just-created session alive. Preserve that live session so the user can
+	// reattach instead of treating the parent client teardown as a launch failure.
 	const attachFailureStderr = attached.stderr?.trim() ?? "";
 	if (attachFailureStderr.length === 0) {
 		const probeAfterAttachFailure = probeHasSession();
 		if (probeAfterAttachFailure.exitCode === 0) {
-			(context.diagnosticWriter ?? safeStderrWrite)(
-				formatTmuxLaunchDiagnostic("attach disconnected", attached.stderr),
-			);
+			diagnostic(formatTmuxLaunchDiagnostic("attach disconnected", attached.stderr));
 			return true;
 		}
 	}
 	cleanupCreatedTmuxSessionAfterFailure(plan, spawnSync, options, ownerIsolationProbe, new Error("attach failed"));
-	(context.diagnosticWriter ?? safeStderrWrite)(formatTmuxLaunchDiagnostic("attach failed", attached.stderr));
+	diagnostic(formatTmuxLaunchDiagnostic("attach failed", attached.stderr));
 	return true;
 }
