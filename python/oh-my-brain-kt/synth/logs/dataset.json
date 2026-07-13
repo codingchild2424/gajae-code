@@ -1,15 +1,22 @@
 {
- "source_files": [],
- "students": 0,
- "interactions": 0,
- "kcs_used": 0,
- "questions_used": 0,
- "seq_len_mean": 0.0,
- "seq_len_median": 0,
- "seq_len_min": 0,
- "seq_len_max": 0,
- "overall_acc": 0.0,
- "multi_kc_interaction_share": 0.0,
+ "method": "calibrated response model (LLM-measured item difficulty + model strata; persona latents for ability/learning)",
+ "students": 4000,
+ "interactions": 289752,
+ "kcs_used": 100,
+ "questions_used": 1971,
+ "seq_len_mean": 72.4,
+ "seq_len_median": 63,
+ "seq_len_min": 20,
+ "seq_len_max": 200,
+ "overall_acc": 0.7006,
+ "multi_kc_interaction_share": 0.5661,
+ "model_strata_logits": {
+  "Qwen2.5-0.5B-Instruct": -0.594,
+  "Qwen2.5-1.5B-Instruct": 0.315,
+  "Qwen2.5-3B-Instruct": 0.441,
+  "SmolLM2-1.7B-Instruct": -0.162
+ },
+ "calibrated_items": 1971,
  "assist09_reference": {
   "students": 4163,
   "kcs": 110,
@@ -17,23 +24,58 @@
   "seq_len_mean": 78
  },
  "gates": {
-  "n_interactions": 0,
-  "overall_acc": 0.0,
+  "n_interactions": 289752,
+  "overall_acc": 0.7006301940970209,
   "difficulty_monotonicity": {
-   "spearman": 0.0,
-   "items_used": 0
+   "spearman": 0.9593335662757685,
+   "items_used": 1971
   },
   "learner_separation": {
-   "separation": 0.0,
-   "students_used": 0
+   "separation": 0.23604326352053062,
+   "top_acc": 0.8057525817977048,
+   "bottom_acc": 0.5697093182771742,
+   "students_used": 4000
   },
   "learning_curve": {
-   "slope": 0.0,
-   "curve": {}
+   "slope": 0.024006318369511937,
+   "curve": {
+    "1": {
+     "acc": 0.6183222958057395,
+     "n": 40770
+    },
+    "2": {
+     "acc": 0.6269590151777328,
+     "n": 40454
+    },
+    "3": {
+     "acc": 0.6515197949460898,
+     "n": 35893
+    },
+    "4": {
+     "acc": 0.6732629025565734,
+     "n": 31331
+    },
+    "5": {
+     "acc": 0.7020419129500268,
+     "n": 26054
+    },
+    "6": {
+     "acc": 0.7345940821316301,
+     "n": 20041
+    },
+    "7": {
+     "acc": 0.7572449496370491,
+     "n": 17771
+    },
+    "8": {
+     "acc": 0.7736221813475033,
+     "n": 14679
+    }
+   }
   },
   "passed": {
-   "difficulty": false,
-   "separation": false,
+   "difficulty": true,
+   "separation": true,
    "learning": true
   }
  }

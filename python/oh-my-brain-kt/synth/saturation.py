@@ -85,7 +85,8 @@ def main() -> None:
     vocab: list[str] = list(CATALOG)  # store starts catalog-seeded, like the harness
     vocab_set = set(vocab)
 
-    llm = load_llm(args.model)
+    # the vocabulary listing grows with minted tags; give the prompt headroom
+    llm = load_llm(args.model, max_model_len=8192)
     curve: list[dict] = []
     reuse = mint = 0
     multi_kc_counts: dict[int, int] = {1: 0, 2: 0, 3: 0}

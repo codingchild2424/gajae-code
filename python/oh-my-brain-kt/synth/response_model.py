@@ -28,6 +28,9 @@ GUESS = 0.25  # 4-choice MCQ floor
 K_CAP = 8
 LEARN_SCALE = 1.4  # learning_rate in [0.06, 0.3] -> per-practice gain up to ~0.4 logits
 SHRINK = 8.0  # pseudo-observations pulling thin item stats toward p=0.5
+# global ability shift calibrated so overall dataset accuracy lands near the
+# ASSIST09 reference (~0.66); without it the sampled population sat at 0.77
+GLOBAL_SHIFT = -0.7
 
 
 def logit(p: float) -> float:
@@ -52,7 +55,7 @@ def p_correct(persona: Persona, *, b_item: float, kc_id: int, practice_k: int,
               stratum: float) -> float:
     domain = kc_domain(kc_id - 1)
     gain = persona.learning_rate * LEARN_SCALE * min(practice_k, K_CAP)
-    theta = persona.theta(domain) + stratum + gain
+    theta = persona.theta(domain) + stratum + gain + GLOBAL_SHIFT
     return GUESS + (1 - GUESS) / (1 + math.exp(-(theta - b_item)))
 
 

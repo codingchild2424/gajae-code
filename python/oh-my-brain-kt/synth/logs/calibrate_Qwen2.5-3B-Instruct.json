@@ -1,0 +1,9 @@
+{
+ "model": "Qwen/Qwen2.5-3B-Instruct",
+ "samples_per_item": 12,
+ "items": 1971,
+ "answers": 23652,
+ "unparsed": 0,
+ "seconds": 66.7,
+ "mean_p_correct": 0.7152
+}

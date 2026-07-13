@@ -1,0 +1,28 @@
+{
+ "device": "cuda",
+ "n_kc": 100,
+ "d_model": 64,
+ "max_len": 200,
+ "epochs": 30,
+ "lr": 0.001,
+ "batch_size": 256,
+ "students": {
+  "train": 3200,
+  "val": 400,
+  "test": 400
+ },
+ "interactions": 289752,
+ "final_train_loss": 0.5724475908705727,
+ "train_seconds": 8.1,
+ "warm_start": null,
+ "val": {
+  "auc": 0.6560432785564098,
+  "acc": 0.6975033126438385,
+  "n": 28678
+ },
+ "test": {
+  "auc": 0.6574460035958364,
+  "acc": 0.7140075114758659,
+  "n": 28756
+ }
+}

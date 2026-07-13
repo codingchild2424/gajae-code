@@ -100,12 +100,18 @@ This is exactly why benchmark-scale student counts (target 4,000) are
 needed before shipping pretrained weights, and why the tiny 21-outcome
 live-harness model was miscalibrated.
 
-## 5. Question bank ⏳
+## 5. Question bank
 
-_Model: Qwen2.5-3B-Instruct; target 2,500 items (25 per KC), difficulty
-targets {0.2, 0.35, 0.5, 0.65, 0.8} per generation round, distractors must
-encode real misconceptions. Yield stats and coverage: see
-`logs/questions_gen.json`._
+Model: Qwen2.5-3B-Instruct, 500 batched generations, **92 s wall-clock**.
+Yield: **1,971 validated items** (target 2,500; 202 invalid JSON/schema
+rejects, 2 duplicates). Coverage: median 20 per KC, min 5 (11 KCs below
+15) — comparable to real benchmarks' uneven skill coverage. **55.6% of
+items carry 2-3 KC tags** (multi-KC is common, exactly as suspected when
+worrying about KC-store growth). Authored `difficulty` labels were kept
+but later shown non-predictive (§6) and replaced by measured difficulty.
+Known noise: a small fraction of items have debatable answer keys; for KT
+pretraining this lowers the ceiling but does not distort sequence
+dynamics. Full stats: `logs/questions_gen.json`.
 
 ## 6. Pilot result: pure LLM role-play FAILS the gates (negative finding)
 
@@ -153,26 +159,110 @@ The gates then act as an end-to-end check of the generated CSV rather than
 a hope: difficulty monotonicity is inherited from *measured* difficulty,
 not authored labels.
 
-## 7. KC saturation experiment ⏳
+## 7. KC saturation experiment
 
-_3,000 assignment events (80% bank stems, 20% off-catalog topics),
-catalog-seeded vocabulary, reuse-when-close policy. Growth curve, reuse
-rate, labels-per-question distribution, Heaps' β: `logs/saturation.json`._
+Setup: 3,000 assignment events (80% bank stems, 20% deliberately
+off-catalog topics like Rust ownership / Raft / eBPF), catalog-seeded
+100-tag vocabulary, assigner = Qwen2.5-3B at temp 0.3 seeing the full
+current vocabulary with a reuse-when-close instruction. 36.5 s wall-clock.
 
-## 8. AKT pretraining & evaluation ⏳
+Results (`logs/saturation.json`):
 
-_Student-split 80/10/10, next-step AUC/ACC on held-out students, CUDA.
-Metrics: `logs/akt_pretrain.json`; weights: `weights/akt-pretrained.pt`._
+- **Reuse rate 88.3%** of all emitted labels hit an existing tag.
+- **Growth decelerates but does not stop**: 100 → 776 tags over 3,000
+  events; minting falls from ~0.55 tags/event in the first 200 events to
+  **0.11 tags/event in the last 500**. Heaps'-law fit on new-tag growth:
+  **β = 0.66** (sub-linear ⇒ saturating tendency; β=1 would be unbounded
+  linear growth).
+- **Multi-KC tagging is the norm, not the exception**: 52% of questions
+  got 1 tag, 4% got 2, **44% got 3** — consistent with the 55.6% multi-KC
+  share the question generator produced independently.
+- **Quality of minted tags is the real problem**, not the count: many new
+  tags are near-duplicates of catalog entries ("python-recursion" vs
+  "recursion", "git-branch" vs "git-branching-merging", "sql-queries"),
+  or overly item-specific ("salary-filtering", "python-fibonacci").
+  Legitimate new concepts (off-catalog probes) also minted correctly
+  ("kubernetes-pod-scheduling", "raft-consensus", "swift-optionals").
 
-## 9. Harness integration ⏳
+**Implication for the harness.** The KC store will not explode (sub-linear
+growth, 88% reuse), but without a normalization layer it accumulates
+near-duplicate variants that fragment the learner record. Recommended next
+step (matches the original spec's note that "embedding-similarity mapping
+can replace hint equality later"): on assign, fuzzy-match new hints
+against the existing vocabulary (edit distance / containment / embedding)
+and merge before minting; keep minting available for genuinely new
+concepts, which the experiment shows the assigner does recognize.
 
-_The bundled extension uses the pretrained checkpoint whenever a project has
-no locally trained model (KC ids beyond the pretrained vocabulary fall back
-to recent accuracy — enforced in `kt/train.py:mastery`), and local retrains
-warm-start from it (`--init`, KC embedding grown as the vocabulary
-expands)._
+## 8. Dataset & AKT pretraining results
 
-## 10. Limitations
+**Final dataset** (`data/sequences.csv` + `data/interactions_calibrated.jsonl`):
+
+| metric | ours | ASSIST09 reference |
+|---|---|---|
+| students | 4,000 | 4,163 |
+| interactions | 289,752 | 325,637 |
+| KCs | 100 | ~110 |
+| unique items | 1,971 | ~26k |
+| mean / median seq len | 72.4 / 63 | ~78 |
+| overall accuracy | 0.70 | ~0.66 |
+| multi-KC share | 56.6% | n/a (single-skill splits) |
+
+Quality gates on the shipped CSV (all **pass**): difficulty monotonicity
+Spearman **0.959** (vs ~0 in the pure-LLM pilot), learner separation
+**0.236** (top-quartile acc 0.806 vs bottom 0.570), learning-curve slope
+**+0.024**/practice (acc 0.618 → 0.774 over 8 practices). A single global
+ability shift (−0.7 logits) calibrated overall accuracy from 0.77 to 0.70.
+
+**AKT pretraining** (CUDA, 8–15 s per run; student split 80/10/10):
+
+| config | val AUC | test AUC |
+|---|---|---|
+| d=64, 30 epochs (shipped) | 0.656 | **0.657** |
+| d=64, 60–150 epochs | 0.58–0.64 | overfits |
+| d=128 | 0.58–0.59 | overfits faster |
+| d=32, 40 epochs | 0.657 | 0.660 |
+
+Ceiling analysis: the item-level oracle (true generative probabilities)
+scores AUC **0.825**, but the AKT deliberately never sees question ids
+(spec R7: unseen questions must map through their KC), and the **KC-level
+oracle — the fair upper bound for any KC-only model, with perfect
+knowledge of persona latents — is 0.718**. The shipped model's 0.657
+therefore recovers most of the signal a KC-only tracer can express;
+the remaining gap is persona inference from short histories.
+Metrics: `logs/akt_pretrain.json`; weights: `weights/akt-pretrained.pt`
+(298 KB, n_kc=100, d=64).
+
+## 9. Harness integration (verified E2E)
+
+The bundled gjc extension now resolves mastery in this order: locally
+trained project model → **shipped pretrained weights** → recent per-KC
+accuracy. Local retrains (auto-triggered every 20 outcomes) warm-start
+from the pretrained checkpoint (`kt.train --init`, KC embedding grown as
+the vocabulary expands past 100). KC ids outside the pretrained vocabulary
+raise in `kt/train.py:mastery` and fall back to recent accuracy upstream.
+
+Verified end-to-end against the real extension factory: a fresh project
+with 3 graded outcomes returns `source: "akt-model"` from the pretrained
+weights with a plausible estimate (deadlocks, 1-of-3 correct → mastery
+0.675, `recent_accuracy: 0.333` reported alongside), while an
+out-of-catalog KC (id 101) cleanly falls back to recent accuracy.
+Contrast with the pre-pretraining behavior measured earlier the same day:
+an AKT trained on only 21 real outcomes rated a 0/7 KC at 0.95.
+
+## 10. Conclusions
+
+1. Benchmark-scale synthetic KT data **can** be produced locally in
+   minutes, but not by pure small-LLM role-play — measurement + calibrated
+   sampling is the workable division of labor (pilot: all gates fail;
+   final: mono 0.96 / sep 0.24 / slope +0.02, all pass).
+2. The shipped AKT (test AUC 0.657 on held-out students, KC-only fair
+   ceiling 0.718) removes the harness's cold-start miscalibration.
+3. KC vocabularies grow sub-linearly under a reuse-instructed assigner
+   (β=0.66, 88% reuse) — bounded in practice, but a fuzzy-merge
+   normalization layer is the right next investment, and multi-KC tagging
+   (~half of items) should eventually reach the KT model itself.
+
+## 11. Limitations
 
 - Synthetic learners inherit the biases of small instruct models; the
   difficulty scale is anchored to what confuses these models, which only
