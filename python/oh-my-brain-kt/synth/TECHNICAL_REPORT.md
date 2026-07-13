@@ -3,7 +3,9 @@
 Status: **in progress** (sections marked ⏳ are filled as runs complete)
 Date started: 2026-07-13
 Hardware: 1× NVIDIA RTX 3090 (24 GB), CUDA 12.8, PyTorch 2.9.1
-Inference stack: vLLM (offline batched engine), local small models only
+Inference stack: vLLM 0.11.2 (offline batched engine), local small models only
+(environment pins and the three dependency traps we hit are recorded in
+`synth/requirements.txt`)
 
 ## 1. Goal
 
@@ -105,11 +107,51 @@ targets {0.2, 0.35, 0.5, 0.65, 0.8} per generation round, distractors must
 encode real misconceptions. Yield stats and coverage: see
 `logs/questions_gen.json`._
 
-## 6. Simulation runs & quality gates ⏳
+## 6. Pilot result: pure LLM role-play FAILS the gates (negative finding)
 
-_Pilot (50 students/model) gates first; full run only on pass. Per-model
-throughput, parse-failure rates, and gate values: `logs/simulate_*.json`;
-merged dataset stats vs ASSIST09: `logs/dataset.json`._
+Pilot: 50 students × 4 models × ~75 items each (15.7k answers). Parse
+robustness and throughput were excellent; **validity was not**:
+
+| model | acc | parse-fail | ans/s | difficulty ρ | separation | learn slope |
+|---|---|---|---|---|---|---|
+| Qwen2.5-0.5B | 0.302 | 0.002 | 430 | 0.06 | 0.08 | −0.012 |
+| Qwen2.5-1.5B | 0.662 | 0.002 | 190 | −0.07 | 0.04 | +0.000 |
+| SmolLM2-1.7B | 0.470 | 0.015 | 141 | −0.09 | 0.12 | +0.004 |
+| Qwen2.5-3B | 0.708 | 0.001 | 101 | 0.12 | 0.01 | −0.003 |
+
+(gates require ρ ≥ 0.4, separation ≥ 0.2, slope ≥ 0; full JSON in
+`logs/simulate_*pilot.json`)
+
+Three failure modes, all instructive:
+1. **Generator difficulty labels are fiction.** Spearman between authored
+   difficulty and measured error rate ≈ 0 on every model.
+2. **Model capability swamps persona ability.** Accuracy is set almost
+   entirely by which model answers (0.30 → 0.71 across families); the
+   persona description + temperature encoding moved separation by at most
+   0.12 — small models cannot reliably "answer at a weaker level".
+3. **No learning signal** from prompt-side practice context.
+
+### Design pivot: two-stage hybrid (measure with LLMs, sample calibrated)
+
+What LLMs measure reliably at this scale is *item difficulty* (empirical
+error rates under repeated sampling) and *capability strata* between model
+families. What they cannot express is within-population individual
+differences and practice effects. So:
+
+- **Stage 1 (LLM measurement)** — `calibrate_items.py`: every bank item
+  answered 12× per calibration model at fixed temperature 0.7; pooled
+  error rate → shrunk logit difficulty `b_item`. Pilot accuracies →
+  centered logit **model strata**.
+- **Stage 2 (calibrated sampling)** — `response_model.py` +
+  `generate_dataset.py`: guess-floored 1PL-IRT with learning,
+  `p = 0.25 + 0.75·σ(θ_ability+domain + stratum + lr·min(k,8)·scale − b_item)`,
+  sampled deterministically for the full 4,000-student population over the
+  spiral curricula. Unit tests assert the population recovers separation
+  ≥ 0.2 and positive learning curves before any dataset is written.
+
+The gates then act as an end-to-end check of the generated CSV rather than
+a hope: difficulty monotonicity is inherited from *measured* difficulty,
+not authored labels.
 
 ## 7. KC saturation experiment ⏳
 

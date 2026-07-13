@@ -1,0 +1,40 @@
+{
+ "source_files": [],
+ "students": 0,
+ "interactions": 0,
+ "kcs_used": 0,
+ "questions_used": 0,
+ "seq_len_mean": 0.0,
+ "seq_len_median": 0,
+ "seq_len_min": 0,
+ "seq_len_max": 0,
+ "overall_acc": 0.0,
+ "multi_kc_interaction_share": 0.0,
+ "assist09_reference": {
+  "students": 4163,
+  "kcs": 110,
+  "interactions": 325637,
+  "seq_len_mean": 78
+ },
+ "gates": {
+  "n_interactions": 0,
+  "overall_acc": 0.0,
+  "difficulty_monotonicity": {
+   "spearman": 0.0,
+   "items_used": 0
+  },
+  "learner_separation": {
+   "separation": 0.0,
+   "students_used": 0
+  },
+  "learning_curve": {
+   "slope": 0.0,
+   "curve": {}
+  },
+  "passed": {
+   "difficulty": false,
+   "separation": false,
+   "learning": true
+  }
+ }
+}
