@@ -117,6 +117,11 @@ export default function ohMyBrain(pi: ExtensionAPI): void {
 		return { stdout: result.stdout ?? "", stderr: result.stderr ?? "", code: result.code ?? null };
 	};
 
+	const candidatePretrained = ktDir ? path.join(ktDir, "weights", "akt-pretrained.pt") : undefined;
+	const pretrainedCheckpoint =
+		candidatePretrained && fs.existsSync(candidatePretrained) ? candidatePretrained : undefined;
+	const masteryOptions = ktDir ? { exec, ktDir, pretrainedCheckpoint } : undefined;
+
 	function getState(cwd: string): OmbState {
 		if (!state) {
 			const p = resolveOmbPaths(cwd);
@@ -172,7 +177,10 @@ export default function ohMyBrain(pi: ExtensionAPI): void {
 			lastTrainCount = count;
 			ensureDir(s.p.ktModelsDir);
 			s.db.exportSequencesCsv(s.p.sequencesCsv);
-			void exec("python3", ["-m", "kt.train", "--csv", s.p.sequencesCsv, "--out", s.p.aktCheckpoint], {
+			const trainArgs = ["-m", "kt.train", "--csv", s.p.sequencesCsv, "--out", s.p.aktCheckpoint];
+			// warm-start local retrains from the shipped pretrained weights
+			if (pretrainedCheckpoint) trainArgs.push("--init", pretrainedCheckpoint);
+			void exec("python3", trainArgs, {
 				cwd: ktDir,
 				timeout: 10 * 60_000,
 			}).catch(() => {});
@@ -284,7 +292,7 @@ export default function ohMyBrain(pi: ExtensionAPI): void {
 			s.db.recordOutcome(params.user_id ?? "local", q, params.correct);
 			rebuildDashboard(s);
 			maybeRetrain(s);
-			const mastery = await estimateMastery(s.db, s.p, q.kcId, ktDir ? { exec, ktDir } : undefined);
+			const mastery = await estimateMastery(s.db, s.p, q.kcId, masteryOptions);
 			appendJsonl(s.p.interventionsLog, {
 				type: "grade",
 				kc: params.kc_hint,
@@ -404,7 +412,7 @@ export default function ohMyBrain(pi: ExtensionAPI): void {
 					],
 				};
 			}
-			const mastery = await estimateMastery(s.db, s.p, kcId, ktDir ? { exec, ktDir } : undefined);
+			const mastery = await estimateMastery(s.db, s.p, kcId, masteryOptions);
 			return {
 				content: [
 					{

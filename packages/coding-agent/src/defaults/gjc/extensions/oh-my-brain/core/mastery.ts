@@ -92,16 +92,20 @@ export async function estimateMastery(
 	db: OmbDb,
 	paths: OmbPaths,
 	kcId: number,
-	options?: { exec?: PythonExec; ktDir?: string },
+	options?: { exec?: PythonExec; ktDir?: string; pretrainedCheckpoint?: string },
 ): Promise<MasteryEstimate> {
 	const history = latestUserHistory(db.readOutcomes());
 	const acc = recentAccuracy(history, kcId);
 	const streak = correctStreak(history, kcId);
 	if (options?.exec && options.ktDir) {
+		// locally trained model wins; otherwise the shipped pretrained weights
+		const checkpoint = fs.existsSync(paths.aktCheckpoint)
+			? paths.aktCheckpoint
+			: (options.pretrainedCheckpoint ?? paths.aktCheckpoint);
 		const model = await aktMastery(
 			options.exec,
 			options.ktDir,
-			paths.aktCheckpoint,
+			checkpoint,
 			history.map(r => [r.kcId, r.correct] as [number, number]),
 			kcId,
 		);
