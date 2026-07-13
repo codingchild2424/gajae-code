@@ -103,7 +103,7 @@ live-harness model was miscalibrated.
 ## 5. Question bank
 
 Model: Qwen2.5-3B-Instruct, 500 batched generations, **92 s wall-clock**.
-Yield: **1,971 validated items** (target 2,500; 202 invalid JSON/schema
+Yield: **1,971 generated items; 1,461 after the answer-key audit** (§11.4) (target 2,500; 202 invalid JSON/schema
 rejects, 2 duplicates). Coverage: median 20 per KC, min 5 (11 KCs below
 15) — comparable to real benchmarks' uneven skill coverage. **55.6% of
 items carry 2-3 KC tags** (multi-KC is common, exactly as suspected when
@@ -202,22 +202,23 @@ concepts, which the experiment shows the assigner does recognize.
 | students | 4,000 | 4,163 |
 | interactions | 289,752 | 325,637 |
 | KCs | 100 | ~110 |
-| unique items | 1,971 | ~26k |
+| unique items | 1,461 (audited) | ~26k |
 | mean / median seq len | 72.4 / 63 | ~78 |
-| overall accuracy | 0.70 | ~0.66 |
+| overall accuracy | 0.71 | ~0.66 |
 | multi-KC share | 56.6% | n/a (single-skill splits) |
 
 Quality gates on the shipped CSV (all **pass**): difficulty monotonicity
-Spearman **0.959** (vs ~0 in the pure-LLM pilot), learner separation
-**0.236** (top-quartile acc 0.806 vs bottom 0.570), learning-curve slope
-**+0.024**/practice (acc 0.618 → 0.774 over 8 practices). A single global
-ability shift (−0.7 logits) calibrated overall accuracy from 0.77 to 0.70.
+Spearman **0.940** (vs ~0 in the pure-LLM pilot), learner separation
+**0.247**, learning-curve slope **+0.025**/practice. A single global
+ability shift (−1.1 logits, re-tuned after the audit) calibrated overall
+accuracy to 0.71.
 
 **AKT pretraining** (CUDA, 8–15 s per run; student split 80/10/10):
 
 | config | val AUC | test AUC |
 |---|---|---|
-| d=64, 30 epochs (shipped) | 0.656 | **0.657** |
+| d=64 multi-KC, 20 epochs, audited bank (shipped) | 0.669 | **0.667** |
+| d=64 single-KC, 30 epochs, pre-audit bank | 0.656 | 0.657 |
 | d=64, 60–150 epochs | 0.58–0.64 | overfits |
 | d=128 | 0.58–0.59 | overfits faster |
 | d=32, 40 epochs | 0.657 | 0.660 |
@@ -282,12 +283,16 @@ tested (47 bun + 28+ pytest units green throughout):
    1e-6). Trained from `interactions_calibrated.jsonl`: test AUC 0.659 vs
    0.657 single-KC — marginal, but the representation now matches the
    44-56% multi-KC reality and ships as the pretrained weights.
-4. **Answer-key audit** — every bank item re-keyed by a stronger model
-   (gpt-5.5 via the harness's own codex provider). The 40-item pilot
-   found ~10% wrong keys and a large broken-item fraction (no correct /
-   multiple correct choices — spot-checked and confirmed genuine);
-   results in `logs/answer_audit.json`, bank rewritten, calibration →
-   dataset → pretraining re-run downstream.
+4. **Answer-key audit** — every bank item re-keyed by gpt-5.5 via the
+   harness's own codex provider (4-way parallel, 48 min, all 1,971 items
+   audited): **392 keys corrected (19.9%) and 510 broken items dropped
+   (25.9%** — no correct / multiple correct choices; spot-checked and
+   confirmed genuine), leaving 1,461 items covering all 100 KCs (median
+   15/KC). Calibration, dataset, and pretraining were re-run on the
+   audited bank; cleaner labels lifted held-out AUC 0.659 → 0.667 at
+   matched dataset difficulty. Full change list:
+   `logs/answer_audit.json`; pre-audit bank kept as
+   `data/questions.pre-audit.jsonl`.
 5. **Structural answer withholding** (`omb_quiz`/`omb_quiz_answer` +
    `active_quizzes` table): quizzes are served from the audited bank with
    the key stored only in SQLite — the model can no longer leak an answer
