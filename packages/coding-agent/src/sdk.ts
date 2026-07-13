@@ -57,6 +57,7 @@ import "./discovery";
 import { resolveConfigValue } from "./config/resolve-config-value";
 import { getEmbeddedDefaultGjcSkills } from "./defaults/gjc-defaults";
 import { BUNDLED_GROK_BUILD_EXTENSION_ID, getBundledGrokBuildExtensionFactory } from "./defaults/gjc-grok-cli";
+import { BUNDLED_OH_MY_BRAIN_EXTENSION_ID, getBundledOhMyBrainExtensionFactory } from "./defaults/gjc-oh-my-brain";
 import { initializeWithSettings } from "./discovery";
 import { disposeAllVmContexts, disposeVmContextsByOwner } from "./eval/js/context-manager";
 import { disposeAllKernelSessions, disposeKernelSessionsByOwner } from "./eval/py/executor";
@@ -1657,6 +1658,17 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 				BUNDLED_GROK_BUILD_EXTENSION_ID,
 			);
 			extensionsResult.extensions.push(bundledGrokExtension);
+		}
+
+		if (!extensionsResult.extensions.some(extension => extension.path === BUNDLED_OH_MY_BRAIN_EXTENSION_ID)) {
+			const bundledOhMyBrainExtension = await loadExtensionFromFactory(
+				getBundledOhMyBrainExtensionFactory(),
+				cwd,
+				eventBus,
+				extensionsResult.runtime,
+				BUNDLED_OH_MY_BRAIN_EXTENSION_ID,
+			);
+			extensionsResult.extensions.push(bundledOhMyBrainExtension);
 		}
 
 		// Load inline extensions from factories
