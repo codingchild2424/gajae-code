@@ -303,6 +303,7 @@ export default function ohMyBrain(pi: ExtensionAPI): void {
 							correct: params.correct,
 							mastery: Number(mastery.value.toFixed(3)),
 							mastery_source: mastery.source,
+							recent_accuracy: Number(mastery.recentAccuracy.toFixed(3)),
 							recent_correct_streak: mastery.recentCorrectStreak,
 							reminder:
 								params.correct === 1
@@ -414,8 +415,13 @@ export default function ohMyBrain(pi: ExtensionAPI): void {
 							known: true,
 							mastery: Number(mastery.value.toFixed(3)),
 							source: mastery.source,
+							recent_accuracy: Number(mastery.recentAccuracy.toFixed(3)),
 							attempts: mastery.attempts,
 							recent_correct_streak: mastery.recentCorrectStreak,
+							note:
+								mastery.source === "akt-model" && Math.abs(mastery.value - mastery.recentAccuracy) > 0.4
+									? "Model and recent accuracy disagree strongly (young model); trust recent_accuracy for gating."
+									: undefined,
 						}),
 					},
 				],

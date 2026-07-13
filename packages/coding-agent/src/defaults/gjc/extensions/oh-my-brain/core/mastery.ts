@@ -17,6 +17,12 @@ export interface MasteryEstimate {
 	source: "akt-model" | "recent-accuracy" | "none";
 	attempts: number;
 	recentCorrectStreak: number;
+	/**
+	 * Raw recent per-KC accuracy, always reported alongside the model value:
+	 * a freshly trained AKT on few outcomes can be badly calibrated, and the
+	 * agent should cross-check both before gating difficulty.
+	 */
+	recentAccuracy: number;
 }
 
 /** History of the most recent user (single-learner view), capped at 64. */
@@ -100,11 +106,25 @@ export async function estimateMastery(
 			kcId,
 		);
 		if (model !== null) {
-			return { kcId, value: model, source: "akt-model", attempts: acc.attempts, recentCorrectStreak: streak };
+			return {
+				kcId,
+				value: model,
+				source: "akt-model",
+				attempts: acc.attempts,
+				recentCorrectStreak: streak,
+				recentAccuracy: acc.value,
+			};
 		}
 	}
 	if (acc.attempts > 0) {
-		return { kcId, value: acc.value, source: "recent-accuracy", attempts: acc.attempts, recentCorrectStreak: streak };
+		return {
+			kcId,
+			value: acc.value,
+			source: "recent-accuracy",
+			attempts: acc.attempts,
+			recentCorrectStreak: streak,
+			recentAccuracy: acc.value,
+		};
 	}
-	return { kcId, value: 0, source: "none", attempts: 0, recentCorrectStreak: 0 };
+	return { kcId, value: 0, source: "none", attempts: 0, recentCorrectStreak: 0, recentAccuracy: 0 };
 }
