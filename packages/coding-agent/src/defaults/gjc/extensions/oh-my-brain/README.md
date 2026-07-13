@@ -27,20 +27,25 @@ rendered by the harness UI itself instead of relying on the model to print it.
 
 ## State layout
 
-All state lives in `<project>/.gjc/oh-my-brain/`, same file formats as the
-original harness (drop-in compatible):
+All state lives in `<project>/.gjc/oh-my-brain/`. The learner record is
+SQLite; large append-only raw logs stay as files:
 
 ```
-logs/prompts.jsonl        {ts, session_id, prompt, cwd}
-logs/assessments.jsonl    {ts, session_id, score, trigger, dimensions}
-logs/interventions.jsonl  {type, kc, ..., ts}
+omb.db                    SQLite (WAL): kcs, questions, outcomes,
+                          assessments, preferences — the learner record
+logs/prompts.jsonl        {ts, session_id, prompt, cwd} (raw log, file)
+logs/interventions.jsonl  {type, kc, ..., ts} (raw log, file)
 logs/.onboarded           first-session marker
-kt/data/kc.json           {"kcs": {name→id}, "questions": {norm_text→[kc_id,q_id]}}
-kt/data/sequences.csv     user_id,kc_id,q_id,correct,ts
+kt/data/sequences.csv     CSV export of outcomes, regenerated from the DB
+                          before each KT retrain (Python contract)
 kt/models/akt.pt          AKT checkpoint (auto-retrained every 20 outcomes)
 learning/dashboard.html   self-contained dashboard
 learning/materials/*.html generated material pages
 ```
+
+Legacy file state from the original harness (`kt/data/kc.json`,
+`kt/data/sequences.csv`, `logs/assessments.jsonl`) is imported into the DB
+once on first open, preserving KC/question ids and debt continuity.
 
 ## Knowledge tracing (Python)
 
@@ -58,7 +63,11 @@ mastery degrades softly to recent per-KC accuracy. Override the location with
 
 ## Tests
 
-`packages/coding-agent/test/oh-my-brain.test.ts` (bun test) covers the rubric
-(incl. Korean prompts and the DP1 understanding-seeking exemption), KC store
-numbering, the 100-KC catalog seed, debt status math, mastery fallback,
-material pages, the study server record path, and the dashboard.
+`packages/coding-agent/test/oh-my-brain.test.ts` (bun test, 38 tests) covers
+the rubric (incl. Korean prompts and the DP1 understanding-seeking
+exemption), the SQLite learner record (stable ids, legacy migration, CSV
+export, interleaved writers), debt status math, mastery fallback, material
+pages, the study server record path, the dashboard, and extension
+integration tests that drive the real factory through a mock ExtensionAPI
+(directive injection, onboarding-once, mid-session steer, status-bar gating
+in RPC contexts, tools writing through to the DB).
