@@ -4,15 +4,15 @@
  *
  *   GET  /...      -> files under learning/ (dashboard, materials)
  *   POST /record   -> {"kc_hint": str, "question": str, "correct": 0|1}
- *                     appended to kt/data/sequences.csv via the KC store,
- *                     exactly like agent-graded outcomes
+ *                     recorded to the SQLite learner record, exactly like
+ *                     agent-graded outcomes
  *
  * Everything stays on localhost; no external requests.
  */
 import * as fs from "node:fs";
 import * as http from "node:http";
 import * as path from "node:path";
-import { KCStore } from "./kc-store";
+import type { OmbDb } from "./db";
 import type { OmbPaths } from "./paths";
 
 export const STUDY_SERVER_PORT = 8787;
@@ -47,6 +47,7 @@ function readBody(req: http.IncomingMessage): Promise<string> {
 
 export function startStudyServer(
 	paths: OmbPaths,
+	db: OmbDb,
 	options?: { port?: number; onRecord?: () => void },
 ): Promise<StudyServerHandle> {
 	const port = options?.port ?? STUDY_SERVER_PORT;
@@ -59,9 +60,8 @@ export function startStudyServer(
 					return;
 				}
 				const data = JSON.parse(await readBody(req));
-				const store = new KCStore(paths.kcJson);
-				const q = store.assign(String(data.question), String(data.kc_hint));
-				store.recordOutcome(paths.sequencesCsv, "local", q, Number(data.correct));
+				const q = db.assign(String(data.question), String(data.kc_hint));
+				db.recordOutcome("local", q, Number(data.correct));
 				options?.onRecord?.();
 				const body = JSON.stringify({ ok: true, kc_id: q.kcId, q_id: q.qId });
 				res.writeHead(200, { "Content-Type": "application/json" }).end(body);

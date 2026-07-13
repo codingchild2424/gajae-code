@@ -9,8 +9,9 @@
  */
 import * as fs from "node:fs";
 import * as path from "node:path";
+import type { OmbDb } from "./db";
 import { computeStatus } from "./debt-status";
-import { KCStore, readSequences, type SequenceRow } from "./kc-store";
+import type { SequenceRow } from "./kc-store";
 import { readJsonl } from "./logs";
 import { escapeHtml } from "./material-page";
 import type { OmbPaths } from "./paths";
@@ -138,13 +139,13 @@ function statusBadge(m: number): [string, string] {
  * Build the dashboard. `masteryVals` maps kc_id (string) to model mastery in
  * [0,1]; pass an empty object when no KT model is available (soft degrade).
  */
-export function buildDashboard(paths: OmbPaths, masteryVals: Record<string, number> = {}): string {
+export function buildDashboard(paths: OmbPaths, db: OmbDb, masteryVals: Record<string, number> = {}): string {
 	fs.mkdirSync(path.dirname(paths.dashboardHtml), { recursive: true });
 
 	const prompts = readJsonl(paths.promptsLog);
-	const assessments = readJsonl(paths.assessmentsLog);
-	const names = new KCStore(paths.kcJson).kcNames();
-	const rows: SequenceRow[] = readSequences(paths.sequencesCsv);
+	const assessments = db.readAssessments(50);
+	const names = db.kcNames();
+	const rows: SequenceRow[] = db.readOutcomes();
 
 	const parts: string[] = [
 		"<html><head><meta charset='utf-8'><meta name='viewport' content='width=device-width,initial-scale=1'>" +
@@ -152,7 +153,7 @@ export function buildDashboard(paths: OmbPaths, masteryVals: Record<string, numb
 		"<h1>Learning dashboard</h1><div class='sub'>oh-my-brain &middot; everything below stays on this machine</div>",
 	];
 
-	const st = computeStatus(paths);
+	const st = computeStatus(db);
 	const pct = Math.round(100 * st.repayRatio);
 	parts.push(
 		"<div class='card'><b>Cognitive debt</b><br>" +
@@ -224,17 +225,17 @@ export function buildDashboard(paths: OmbPaths, masteryVals: Record<string, numb
 			);
 		}
 		if (prompts.length) {
-			const verdicts = new Map<number, Record<string, unknown>>();
-			for (const a of assessments) verdicts.set(Math.round(Number(a.ts ?? 0) * 10) / 10, a);
+			const verdicts = new Map<number, (typeof assessments)[number]>();
+			for (const a of assessments) verdicts.set(Math.round(a.ts * 10) / 10, a);
 			parts.push(
 				"<h2>Recent prompts</h2><div class='card'><table>" +
 					"<tr><th>Prompt</th><th>Debt score</th><th>Triggered</th></tr>",
 			);
 			for (const p of prompts.slice(-10)) {
-				const a = verdicts.get(Math.round(Number(p.ts ?? 0) * 10) / 10) ?? {};
+				const a = verdicts.get(Math.round(Number(p.ts ?? 0) * 10) / 10);
 				parts.push(
 					`<tr><td>${escapeHtml(String(p.prompt ?? "").slice(0, 80))}</td>` +
-						`<td>${a.score ?? "-"}</td><td>${a.trigger ?? "-"}</td></tr>`,
+						`<td>${a?.score ?? "-"}</td><td>${a?.trigger ?? "-"}</td></tr>`,
 				);
 			}
 			parts.push("</table></div>");

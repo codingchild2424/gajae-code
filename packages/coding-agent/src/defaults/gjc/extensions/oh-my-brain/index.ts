@@ -14,6 +14,11 @@
  * - `kt.train.mastery`     -> `omb_mastery` tool (AKT via Python, accuracy fallback)
  * - status bar             -> live TUI footer status (no model printing needed)
  *
+ * Learner record (outcomes, KC/question numbering, assessments, preferences)
+ * lives in SQLite (`.gjc/oh-my-brain/omb.db`); large append-only raw logs
+ * (prompts, interventions) stay as JSONL files. Legacy file state is imported
+ * on first open.
+ *
  * Everything is fail-open: harness errors must never block the user's work.
  */
 import * as fs from "node:fs";
@@ -21,6 +26,7 @@ import * as path from "node:path";
 import { fileURLToPath } from "node:url";
 import type { ExtensionAPI, ExtensionContext } from "../../../../extensibility/extensions/types";
 import { buildDashboard } from "./core/dashboard";
+import { OmbDb } from "./core/db";
 import { computeStatus, renderBar } from "./core/debt-status";
 import {
 	learningCheckDirective,
@@ -29,9 +35,8 @@ import {
 	onboardingDirective,
 	POLICY,
 } from "./core/directives";
-import { seedStore } from "./core/kc-catalog";
-import { KCStore, readSequences } from "./core/kc-store";
-import { appendAssessment, appendJsonl, appendPrompt, nowTs } from "./core/logs";
+import { CATALOG } from "./core/kc-catalog";
+import { appendJsonl, appendPrompt, nowTs } from "./core/logs";
 import { estimateMastery, type PythonExec } from "./core/mastery";
 import { buildMaterialPage, type QuizItem } from "./core/material-page";
 import { ensureDir, type OmbPaths, resolveOmbPaths } from "./core/paths";
@@ -40,6 +45,11 @@ import { STUDY_SERVER_PORT, type StudyServerHandle, startStudyServer } from "./c
 
 const STATUS_KEY = "oh-my-brain";
 const RETRAIN_EVERY = 20;
+
+interface OmbState {
+	p: OmbPaths;
+	db: OmbDb;
+}
 
 /** Locate the bundled Python KT pipeline (dev/source checkouts only; fail-open elsewhere). */
 function findKtDir(): string | undefined {
@@ -91,7 +101,7 @@ async function scoreWithConfiguredJudge(prompt: string): Promise<RubricResult> {
 export default function ohMyBrain(pi: ExtensionAPI): void {
 	const z = pi.zod;
 	const sessionId = `gjc-${Date.now().toString(36)}-${process.pid}`;
-	let paths: OmbPaths | undefined;
+	let state: OmbState | undefined;
 	let studyServer: StudyServerHandle | undefined;
 	let toolCallCount = 0;
 	let midSessionFired = false;
@@ -107,18 +117,20 @@ export default function ohMyBrain(pi: ExtensionAPI): void {
 		return { stdout: result.stdout ?? "", stderr: result.stderr ?? "", code: result.code ?? null };
 	};
 
-	function getPaths(cwd: string): OmbPaths {
-		if (!paths) {
-			paths = resolveOmbPaths(cwd);
-			ensureDir(paths.logsDir);
-			ensureDir(paths.ktDataDir);
+	function getState(cwd: string): OmbState {
+		if (!state) {
+			const p = resolveOmbPaths(cwd);
+			ensureDir(p.logsDir);
+			const db = new OmbDb(p.dbFile);
 			try {
-				seedStore(paths.kcJson);
+				db.importLegacyFiles(p);
+				db.seedKcs(CATALOG);
 			} catch {
 				// fail-open
 			}
+			state = { p, db };
 		}
-		return paths;
+		return state;
 	}
 
 	function refreshStatus(ctx: ExtensionContext): void {
@@ -127,39 +139,40 @@ export default function ohMyBrain(pi: ExtensionAPI): void {
 			// bridges serialize UI requests onto the wire, where an unsolicited
 			// setStatus frame breaks clients that expect `ready` first.
 			if (!ctx.hasUI || ctx.workflowGate) return;
-			const p = getPaths(ctx.cwd);
-			ctx.ui.setStatus(STATUS_KEY, renderBar(computeStatus(p)));
+			const { db } = getState(ctx.cwd);
+			ctx.ui.setStatus(STATUS_KEY, renderBar(computeStatus(db)));
 		} catch {
 			// fail-open
 		}
 	}
 
-	function rebuildDashboard(p: OmbPaths): string {
+	function rebuildDashboard(s: OmbState): string {
 		try {
-			return buildDashboard(p);
+			return buildDashboard(s.p, s.db);
 		} catch {
-			return p.dashboardHtml;
+			return s.p.dashboardHtml;
 		}
 	}
 
-	async function ensureStudyServer(p: OmbPaths): Promise<StudyServerHandle | undefined> {
+	async function ensureStudyServer(s: OmbState): Promise<StudyServerHandle | undefined> {
 		if (studyServer) return studyServer;
 		try {
-			studyServer = await startStudyServer(p, { onRecord: () => rebuildDashboard(p) });
+			studyServer = await startStudyServer(s.p, s.db, { onRecord: () => rebuildDashboard(s) });
 			return studyServer;
 		} catch {
 			return undefined; // port taken (another session) or sandboxed: pages still work via file://
 		}
 	}
 
-	function maybeRetrain(p: OmbPaths): void {
+	function maybeRetrain(s: OmbState): void {
 		if (!ktDir) return;
 		try {
-			const rows = readSequences(p.sequencesCsv);
-			if (rows.length - lastTrainCount < RETRAIN_EVERY) return;
-			lastTrainCount = rows.length;
-			ensureDir(p.ktModelsDir);
-			void exec("python3", ["-m", "kt.train", "--csv", p.sequencesCsv, "--out", p.aktCheckpoint], {
+			const count = s.db.outcomeCount();
+			if (count - lastTrainCount < RETRAIN_EVERY) return;
+			lastTrainCount = count;
+			ensureDir(s.p.ktModelsDir);
+			s.db.exportSequencesCsv(s.p.sequencesCsv);
+			void exec("python3", ["-m", "kt.train", "--csv", s.p.sequencesCsv, "--out", s.p.aktCheckpoint], {
 				cwd: ktDir,
 				timeout: 10 * 60_000,
 			}).catch(() => {});
@@ -171,24 +184,24 @@ export default function ohMyBrain(pi: ExtensionAPI): void {
 	// ---------------------------------------------------------------- events
 
 	pi.on("session_start", (_event, ctx) => {
-		const p = getPaths(ctx.cwd);
+		const { p } = getState(ctx.cwd);
 		if (!fs.existsSync(p.onboardedMarker)) onboardingPending = true;
 		refreshStatus(ctx);
 	});
 
 	pi.on("before_agent_start", async (event, ctx) => {
-		const p = getPaths(ctx.cwd);
 		const systemPrompt = [...event.systemPrompt, POLICY];
 		try {
-			appendPrompt(p.promptsLog, sessionId, event.prompt, ctx.cwd);
+			const s = getState(ctx.cwd);
+			appendPrompt(s.p.promptsLog, sessionId, event.prompt, ctx.cwd);
 			if (onboardingPending) {
 				onboardingPending = false;
 				try {
-					fs.writeFileSync(p.onboardedMarker, "shown\n", "utf-8");
+					fs.writeFileSync(s.p.onboardedMarker, "shown\n", "utf-8");
 				} catch {
 					// read-only sandbox: onboard anyway, may repeat next session
 				}
-				const dashboard = rebuildDashboard(p);
+				const dashboard = rebuildDashboard(s);
 				return {
 					systemPrompt,
 					message: {
@@ -199,7 +212,7 @@ export default function ohMyBrain(pi: ExtensionAPI): void {
 				};
 			}
 			const result = await scoreWithConfiguredJudge(event.prompt);
-			appendAssessment(p.assessmentsLog, sessionId, result);
+			s.db.recordAssessment(sessionId, result);
 			refreshStatus(ctx);
 			if (result.trigger) {
 				return {
@@ -239,6 +252,12 @@ export default function ohMyBrain(pi: ExtensionAPI): void {
 	pi.on("session_shutdown", () => {
 		studyServer?.close();
 		studyServer = undefined;
+		try {
+			state?.db.close();
+		} catch {
+			// already closed
+		}
+		state = undefined;
 	});
 
 	// ----------------------------------------------------------------- tools
@@ -260,14 +279,13 @@ export default function ohMyBrain(pi: ExtensionAPI): void {
 			user_id: z.string().optional().describe("Learner id (default 'local')"),
 		}),
 		async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
-			const p = getPaths(ctx?.cwd ?? process.cwd());
-			const store = new KCStore(p.kcJson);
-			const q = store.assign(params.question, params.kc_hint);
-			store.recordOutcome(p.sequencesCsv, params.user_id ?? "local", q, params.correct);
-			rebuildDashboard(p);
-			maybeRetrain(p);
-			const mastery = await estimateMastery(p, q.kcId, ktDir ? { exec, ktDir } : undefined);
-			appendJsonl(p.interventionsLog, {
+			const s = getState(ctx?.cwd ?? process.cwd());
+			const q = s.db.assign(params.question, params.kc_hint);
+			s.db.recordOutcome(params.user_id ?? "local", q, params.correct);
+			rebuildDashboard(s);
+			maybeRetrain(s);
+			const mastery = await estimateMastery(s.db, s.p, q.kcId, ktDir ? { exec, ktDir } : undefined);
+			appendJsonl(s.p.interventionsLog, {
 				type: "grade",
 				kc: params.kc_hint,
 				kc_id: q.kcId,
@@ -328,8 +346,8 @@ export default function ohMyBrain(pi: ExtensionAPI): void {
 				.describe("Recorded MCQ items; browser clicks are graded into the learner record"),
 		}),
 		async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
-			const p = getPaths(ctx?.cwd ?? process.cwd());
-			const pagePath = buildMaterialPage(p, {
+			const s = getState(ctx?.cwd ?? process.cwd());
+			const pagePath = buildMaterialPage(s.p, {
 				title: params.title,
 				kc: params.kc,
 				bodyHtml: params.body_html,
@@ -339,8 +357,8 @@ export default function ohMyBrain(pi: ExtensionAPI): void {
 				interactiveHtml: params.interactive_html,
 				quizItems: params.quiz_items as QuizItem[] | undefined,
 			});
-			appendJsonl(p.interventionsLog, { type: "resource_gen", kc: params.kc, path: pagePath, ts: nowTs() });
-			const server = await ensureStudyServer(p);
+			appendJsonl(s.p.interventionsLog, { type: "resource_gen", kc: params.kc, path: pagePath, ts: nowTs() });
+			const server = await ensureStudyServer(s);
 			const url = server
 				? `http://localhost:${server.port}/materials/${path.basename(pagePath)}`
 				: `file://${pagePath}`;
@@ -373,11 +391,8 @@ export default function ohMyBrain(pi: ExtensionAPI): void {
 			kc_hint: z.string().describe("Knowledge-component label to look up"),
 		}),
 		async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
-			const p = getPaths(ctx?.cwd ?? process.cwd());
-			const store = new KCStore(p.kcJson);
-			const names = store.kcNames();
-			const norm = params.kc_hint.toLowerCase().split(/\s+/).join(" ");
-			const kcId = Number(Object.entries(names).find(([, name]) => name === norm)?.[0] ?? 0);
+			const s = getState(ctx?.cwd ?? process.cwd());
+			const kcId = s.db.kcIdByName(params.kc_hint);
 			if (!kcId) {
 				return {
 					content: [
@@ -388,7 +403,7 @@ export default function ohMyBrain(pi: ExtensionAPI): void {
 					],
 				};
 			}
-			const mastery = await estimateMastery(p, kcId, ktDir ? { exec, ktDir } : undefined);
+			const mastery = await estimateMastery(s.db, s.p, kcId, ktDir ? { exec, ktDir } : undefined);
 			return {
 				content: [
 					{
@@ -413,8 +428,8 @@ export default function ohMyBrain(pi: ExtensionAPI): void {
 	pi.registerCommand("omb-status", {
 		description: "Show the cognitive-debt status bar",
 		handler: async (_args, ctx) => {
-			const p = getPaths(ctx.cwd);
-			ctx.ui.notify(renderBar(computeStatus(p)), "info");
+			const { db } = getState(ctx.cwd);
+			ctx.ui.notify(renderBar(computeStatus(db)), "info");
 			refreshStatus(ctx);
 		},
 	});
@@ -422,9 +437,9 @@ export default function ohMyBrain(pi: ExtensionAPI): void {
 	pi.registerCommand("omb-dashboard", {
 		description: "Rebuild the learning dashboard and show its link",
 		handler: async (_args, ctx) => {
-			const p = getPaths(ctx.cwd);
-			const out = rebuildDashboard(p);
-			const server = await ensureStudyServer(p);
+			const s = getState(ctx.cwd);
+			const out = rebuildDashboard(s);
+			const server = await ensureStudyServer(s);
 			const link = server ? `http://localhost:${server.port}/dashboard.html` : `file://${out}`;
 			ctx.ui.notify(`Learning dashboard: ${link}`, "info");
 		},
@@ -433,9 +448,9 @@ export default function ohMyBrain(pi: ExtensionAPI): void {
 	pi.registerCommand("omb-study", {
 		description: "Start the local study server (serves materials, records quiz answers)",
 		handler: async (_args, ctx) => {
-			const p = getPaths(ctx.cwd);
-			rebuildDashboard(p);
-			const server = await ensureStudyServer(p);
+			const s = getState(ctx.cwd);
+			rebuildDashboard(s);
+			const server = await ensureStudyServer(s);
 			ctx.ui.notify(
 				server
 					? `Study server: http://localhost:${server.port}/dashboard.html`

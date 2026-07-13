@@ -10,6 +10,7 @@ import * as path from "node:path";
 
 export interface OmbPaths {
 	root: string;
+	dbFile: string;
 	logsDir: string;
 	promptsLog: string;
 	assessmentsLog: string;
@@ -34,6 +35,7 @@ export function resolveOmbPaths(cwd: string): OmbPaths {
 	const learningDir = path.join(root, "learning");
 	return {
 		root,
+		dbFile: path.join(root, "omb.db"),
 		logsDir,
 		promptsLog: path.join(logsDir, "prompts.jsonl"),
 		assessmentsLog: path.join(logsDir, "assessments.jsonl"),

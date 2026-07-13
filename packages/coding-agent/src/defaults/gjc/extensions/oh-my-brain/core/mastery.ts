@@ -3,11 +3,12 @@
  *
  * Primary path: the local AKT checkpoint queried through the bundled Python
  * KT pipeline (python/oh-my-brain-kt). Fallback path (no checkpoint, no
- * Python, any error): recent per-KC accuracy from sequences.csv — the same
- * degradation the original harness used.
+ * Python, any error): recent per-KC accuracy from the learner record — the
+ * same degradation the original harness used.
  */
 import * as fs from "node:fs";
-import { readSequences, type SequenceRow } from "./kc-store";
+import type { OmbDb } from "./db";
+import type { SequenceRow } from "./kc-store";
 import type { OmbPaths } from "./paths";
 
 export interface MasteryEstimate {
@@ -46,7 +47,7 @@ function correctStreak(rows: SequenceRow[], kcId: number): number {
 export type PythonExec = (
 	command: string,
 	args: string[],
-	options?: { cwd?: string; env?: Record<string, string>; timeout?: number },
+	options?: { cwd?: string; timeout?: number },
 ) => Promise<{ stdout: string; stderr: string; code: number | null }>;
 
 /**
@@ -70,7 +71,7 @@ export async function aktMastery(
 		const payload = JSON.stringify({ ckpt: checkpoint, history, kc: kcId });
 		const result = await exec("python3", ["-c", code, payload], {
 			cwd: ktDir,
-			timeout: 20_000,
+			timeout: 60_000,
 		});
 		if (result.code !== 0) return null;
 		const value = Number.parseFloat(result.stdout.trim());
@@ -82,12 +83,12 @@ export async function aktMastery(
 
 /** Best-available mastery estimate for one KC (model first, accuracy fallback). */
 export async function estimateMastery(
+	db: OmbDb,
 	paths: OmbPaths,
 	kcId: number,
 	options?: { exec?: PythonExec; ktDir?: string },
 ): Promise<MasteryEstimate> {
-	const rows = readSequences(paths.sequencesCsv);
-	const history = latestUserHistory(rows);
+	const history = latestUserHistory(db.readOutcomes());
 	const acc = recentAccuracy(history, kcId);
 	const streak = correctStreak(history, kcId);
 	if (options?.exec && options.ktDir) {
