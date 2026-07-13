@@ -1,6 +1,6 @@
 # oh-my-brain Synthetic KT Dataset & Pretrained AKT — Technical Report
 
-Status: **in progress** (sections marked ⏳ are filled as runs complete)
+Status: **final** (2026-07-14)
 Date started: 2026-07-13
 Hardware: 1× NVIDIA RTX 3090 (24 GB), CUDA 12.8, PyTorch 2.9.1
 Inference stack: vLLM 0.11.2 (offline batched engine), local small models only
