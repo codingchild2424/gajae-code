@@ -123,6 +123,10 @@ export default function ohMyBrain(pi: ExtensionAPI): void {
 
 	function refreshStatus(ctx: ExtensionContext): void {
 		try {
+			// The status bar only exists in interactive mode; RPC/unattended
+			// bridges serialize UI requests onto the wire, where an unsolicited
+			// setStatus frame breaks clients that expect `ready` first.
+			if (!ctx.hasUI || ctx.workflowGate) return;
 			const p = getPaths(ctx.cwd);
 			ctx.ui.setStatus(STATUS_KEY, renderBar(computeStatus(p)));
 		} catch {
