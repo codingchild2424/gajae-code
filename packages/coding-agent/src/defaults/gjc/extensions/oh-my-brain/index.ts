@@ -24,7 +24,9 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { fileURLToPath } from "node:url";
+import { completeSimple } from "@gajae-code/ai";
 import type { ExtensionAPI, ExtensionContext } from "../../../../extensibility/extensions/types";
+import { AktInference } from "./core/akt-infer";
 import { buildDashboard } from "./core/dashboard";
 import { OmbDb } from "./core/db";
 import { computeStatus, renderBar } from "./core/debt-status";
@@ -37,11 +39,12 @@ import {
 } from "./core/directives";
 import { CATALOG } from "./core/kc-catalog";
 import { appendJsonl, appendPrompt, nowTs } from "./core/logs";
-import { estimateMastery, type PythonExec } from "./core/mastery";
+import { aktMasteryBatch, estimateMastery, latestUserHistory, type PythonExec } from "./core/mastery";
 import { buildMaterialPage, type QuizItem } from "./core/material-page";
 import { ensureDir, type OmbPaths, resolveOmbPaths } from "./core/paths";
+import { type BankQuestion, loadQuizBank, pickElimination, type QuizBank, selectQuestion } from "./core/quiz-bank";
 import { llmJudge, type RubricResult, scorePrompt } from "./core/rubric";
-import { STUDY_SERVER_PORT, type StudyServerHandle, startStudyServer } from "./core/study-server";
+import { probeStudyServer, STUDY_SERVER_PORT, type StudyServerHandle, startStudyServer } from "./core/study-server";
 
 const STATUS_KEY = "oh-my-brain";
 const RETRAIN_EVERY = 20;
@@ -69,11 +72,37 @@ function findKtDir(): string | undefined {
 	return undefined;
 }
 
-async function scoreWithConfiguredJudge(prompt: string): Promise<RubricResult> {
-	const mode = process.env.OMB_JUDGE ?? "llm";
+/** Judge via the SESSION's own model (no external service): title-generator pattern. */
+function sessionAsk(ctx: ExtensionContext): ((text: string) => Promise<string>) | undefined {
+	const model = ctx.model;
+	if (!model) return undefined;
+	return async text => {
+		const apiKey = await ctx.modelRegistry.getApiKey(model);
+		if (!apiKey) throw new Error("judge: no api key for session model");
+		const controller = new AbortController();
+		const timer = setTimeout(() => controller.abort(), 8000);
+		try {
+			const response = await completeSimple(
+				model,
+				{
+					systemPrompt: ["You are a strict single-digit classifier. Reply with ONLY the digit 0 or 1."],
+					messages: [{ role: "user", content: text, timestamp: Date.now() }],
+				},
+				{ apiKey, maxTokens: 2048, disableReasoning: true, signal: controller.signal },
+			);
+			const textPart = response.content.find(c => c.type === "text");
+			if (!textPart || textPart.type !== "text") throw new Error("judge: empty reply");
+			return textPart.text;
+		} finally {
+			clearTimeout(timer);
+		}
+	};
+}
+
+function upstageAsk(): ((text: string) => Promise<string>) | undefined {
 	const apiKey = process.env.UPSTAGE_API_KEY;
-	if (mode !== "llm" || !apiKey) return scorePrompt(prompt);
-	return llmJudge(prompt, async text => {
+	if (!apiKey) return undefined;
+	return async text => {
 		const controller = new AbortController();
 		const timer = setTimeout(() => controller.abort(), 6000);
 		try {
@@ -95,7 +124,20 @@ async function scoreWithConfiguredJudge(prompt: string): Promise<RubricResult> {
 		} finally {
 			clearTimeout(timer);
 		}
-	});
+	};
+}
+
+/**
+ * Judge chain: session model (internal, default) -> Upstage solar-mini
+ * (legacy external, when a key exists) -> regex. llmJudge itself fails open
+ * to the regex scorer on any ask error.
+ */
+async function scoreWithConfiguredJudge(prompt: string, ctx: ExtensionContext): Promise<RubricResult> {
+	const mode = process.env.OMB_JUDGE ?? "llm";
+	if (mode !== "llm") return scorePrompt(prompt);
+	const ask = sessionAsk(ctx) ?? upstageAsk();
+	if (!ask) return scorePrompt(prompt);
+	return llmJudge(prompt, ask);
 }
 
 export default function ohMyBrain(pi: ExtensionAPI): void {
@@ -107,6 +149,7 @@ export default function ohMyBrain(pi: ExtensionAPI): void {
 	let midSessionFired = false;
 	let onboardingPending = false;
 	let lastTrainCount = 0;
+	let lastMasteryVals: Record<string, number> = {};
 	const ktDir = findKtDir();
 
 	const exec: PythonExec = async (command, args, options) => {
@@ -120,7 +163,24 @@ export default function ohMyBrain(pi: ExtensionAPI): void {
 	const candidatePretrained = ktDir ? path.join(ktDir, "weights", "akt-pretrained.pt") : undefined;
 	const pretrainedCheckpoint =
 		candidatePretrained && fs.existsSync(candidatePretrained) ? candidatePretrained : undefined;
-	const masteryOptions = ktDir ? { exec, ktDir, pretrainedCheckpoint } : undefined;
+	// in-process TS inference over the exported pretrained weights: mastery
+	// queries need no Python unless a locally trained checkpoint exists
+	let tsModel: AktInference | undefined;
+	if (ktDir) {
+		try {
+			const jsonWeights = path.join(ktDir, "weights", "akt-pretrained.json");
+			if (fs.existsSync(jsonWeights)) tsModel = AktInference.load(jsonWeights);
+		} catch {
+			// corrupt/missing JSON weights: python + accuracy fallbacks remain
+		}
+	}
+	const masteryOptions = ktDir ? { exec, ktDir, pretrainedCheckpoint, tsModel } : undefined;
+
+	let quizBank: QuizBank | undefined | null = null; // null = not loaded yet
+	function getQuizBank(): QuizBank | undefined {
+		if (quizBank === null) quizBank = ktDir ? loadQuizBank(ktDir) : undefined;
+		return quizBank ?? undefined;
+	}
 
 	function getState(cwd: string): OmbState {
 		if (!state) {
@@ -153,20 +213,77 @@ export default function ohMyBrain(pi: ExtensionAPI): void {
 
 	function rebuildDashboard(s: OmbState): string {
 		try {
-			return buildDashboard(s.p, s.db);
+			return buildDashboard(s.p, s.db, lastMasteryVals);
 		} catch {
 			return s.p.dashboardHtml;
 		}
 	}
 
+	/** Rebuild with fresh model-mastery values (TS in-process, python fallback). */
+	async function rebuildDashboardWithMastery(s: OmbState): Promise<string> {
+		try {
+			if (masteryOptions) {
+				const rows = s.db.readOutcomes();
+				const history = latestUserHistory(rows).map(r => [r.kcId, r.correct] as [number, number]);
+				const kcIds = [...new Set(rows.map(r => r.kcId))];
+				const hasLocalCkpt = fs.existsSync(s.p.aktCheckpoint);
+				if (!hasLocalCkpt && tsModel) {
+					const vals: Record<string, number> = {};
+					for (const kc of kcIds) {
+						try {
+							vals[String(kc)] = tsModel.mastery(history, kc);
+						} catch {
+							// out-of-vocab KC: leave to accuracy display
+						}
+					}
+					lastMasteryVals = vals;
+				} else {
+					const checkpoint = hasLocalCkpt
+						? s.p.aktCheckpoint
+						: (masteryOptions.pretrainedCheckpoint ?? s.p.aktCheckpoint);
+					lastMasteryVals = await aktMasteryBatch(exec, masteryOptions.ktDir, checkpoint, history, kcIds);
+				}
+			}
+		} catch {
+			// keep previous mastery values (fail-open)
+		}
+		return rebuildDashboard(s);
+	}
+
 	async function ensureStudyServer(s: OmbState): Promise<StudyServerHandle | undefined> {
 		if (studyServer) return studyServer;
+		const portFile = path.join(s.p.root, ".study-port");
+		// reuse a live server another session already runs for THIS project
+		const candidates = [STUDY_SERVER_PORT];
 		try {
-			studyServer = await startStudyServer(s.p, s.db, { onRecord: () => rebuildDashboard(s) });
-			return studyServer;
+			const saved = Number(fs.readFileSync(portFile, "utf-8").trim());
+			if (saved && !candidates.includes(saved)) candidates.push(saved);
 		} catch {
-			return undefined; // port taken (another session) or sandboxed: pages still work via file://
+			// no saved port
 		}
+		for (const port of candidates) {
+			if (await probeStudyServer(s.p.root, port)) {
+				studyServer = { port, close: () => {} }; // external server; not ours to close
+				return studyServer;
+			}
+		}
+		const record = { onRecord: () => void rebuildDashboardWithMastery(s) };
+		try {
+			studyServer = await startStudyServer(s.p, s.db, record);
+		} catch {
+			try {
+				// default port held by something else: bind an ephemeral port
+				studyServer = await startStudyServer(s.p, s.db, { ...record, port: 0 });
+			} catch {
+				return undefined; // sandboxed: pages still work via file://
+			}
+		}
+		try {
+			fs.writeFileSync(portFile, String(studyServer.port), "utf-8");
+		} catch {
+			// best effort: other sessions just fall back to the default probe
+		}
+		return studyServer;
 	}
 
 	function maybeRetrain(s: OmbState): void {
@@ -219,10 +336,24 @@ export default function ohMyBrain(pi: ExtensionAPI): void {
 					},
 				};
 			}
-			const result = await scoreWithConfiguredJudge(event.prompt);
+			const result = await scoreWithConfiguredJudge(event.prompt, ctx);
 			s.db.recordAssessment(sessionId, result);
 			refreshStatus(ctx);
 			if (result.trigger) {
+				// mechanical preference enforcement: an active snooze silences
+				// interventions entirely; "fewer" only passes the strongest signals
+				const snoozeUntil = Number(s.db.getPreference("snooze_until") ?? 0);
+				const frequency = s.db.getPreference("frequency") ?? "normal";
+				const suppressed = snoozeUntil > Date.now() / 1000 || (frequency === "fewer" && result.score < 0.9);
+				if (suppressed) {
+					appendJsonl(s.p.interventionsLog, {
+						type: "suppressed",
+						reason: snoozeUntil > Date.now() / 1000 ? "snooze" : "frequency",
+						score: result.score,
+						ts: nowTs(),
+					});
+					return { systemPrompt };
+				}
 				return {
 					systemPrompt,
 					message: {
@@ -290,7 +421,7 @@ export default function ohMyBrain(pi: ExtensionAPI): void {
 			const s = getState(ctx?.cwd ?? process.cwd());
 			const q = s.db.assign(params.question, params.kc_hint);
 			s.db.recordOutcome(params.user_id ?? "local", q, params.correct);
-			rebuildDashboard(s);
+			void rebuildDashboardWithMastery(s);
 			maybeRetrain(s);
 			const mastery = await estimateMastery(s.db, s.p, q.kcId, masteryOptions);
 			appendJsonl(s.p.interventionsLog, {
@@ -317,6 +448,197 @@ export default function ohMyBrain(pi: ExtensionAPI): void {
 								params.correct === 1
 									? "Follow up with ONE deepening resource or a transfer challenge."
 									: "Follow up by GENERATING a material page for this concept via omb_material.",
+						}),
+					},
+				],
+			};
+		},
+	});
+
+	pi.registerTool({
+		name: "omb_quiz",
+		label: "Serve a bank quiz (answer withheld)",
+		description:
+			"oh-my-brain harness tool: serve ONE audited quiz item on a knowledge component, " +
+			"difficulty-matched to the learner's mastery. The answer key is stored only in harness " +
+			"state — it is NEVER returned, so it cannot leak. Prefer this over writing your own quiz " +
+			"whenever the concept is in the catalog; grade replies with omb_quiz_answer.",
+		parameters: z.object({
+			kc_hint: z.string().describe("Knowledge-component label, e.g. 'race-conditions'"),
+		}),
+		async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
+			const s = getState(ctx?.cwd ?? process.cwd());
+			const bank = getQuizBank();
+			const kcId = s.db.kcIdByName(params.kc_hint);
+			if (!bank || !kcId) {
+				return {
+					content: [
+						{
+							type: "text" as const,
+							text: JSON.stringify({
+								available: false,
+								reason: bank ? "concept not in the bank" : "question bank not installed",
+								fallback: "author ONE quiz item yourself and grade it with omb_grade",
+							}),
+						},
+					],
+				};
+			}
+			const mastery = await estimateMastery(s.db, s.p, kcId, masteryOptions);
+			const difficultyPref = (s.db.getPreference("difficulty") ?? "normal") as "easier" | "normal" | "harder";
+			const question = selectQuestion(bank, kcId, mastery.value, s.db.servedBankQIds(), difficultyPref);
+			if (!question) {
+				return {
+					content: [
+						{
+							type: "text" as const,
+							text: JSON.stringify({
+								available: false,
+								reason: "all bank items for this concept already served",
+								fallback: "author ONE quiz item yourself and grade it with omb_grade",
+							}),
+						},
+					],
+				};
+			}
+			const quizId = s.db.createActiveQuiz({
+				bankQId: question.q_id,
+				question: question.q,
+				choices: question.choices,
+				answerIdx: question.answer_idx,
+				kcHint: params.kc_hint,
+			});
+			appendJsonl(s.p.interventionsLog, {
+				type: "bank_quiz",
+				kc: params.kc_hint,
+				quiz_id: quizId,
+				bank_q_id: question.q_id,
+				ts: nowTs(),
+			});
+			return {
+				content: [
+					{
+						type: "text" as const,
+						text: JSON.stringify({
+							available: true,
+							quiz_id: quizId,
+							kc_hint: params.kc_hint,
+							mastery: Number(mastery.value.toFixed(3)),
+							question: question.q,
+							choices: question.choices.map((c, i) => `${"ABCD"[i]}) ${c}`),
+							note: "Answer key is withheld by the harness. Present the item verbatim; grade the user's letter with omb_quiz_answer.",
+						}),
+					},
+				],
+			};
+		},
+	});
+
+	pi.registerTool({
+		name: "omb_quiz_answer",
+		label: "Grade a bank-quiz answer",
+		description:
+			"oh-my-brain harness tool: grade the user's answer (A-D) to an omb_quiz item. The first " +
+			"attempt is recorded in the learner record. Wrong attempts return an eliminated wrong " +
+			"choice to support your Socratic 'narrow' hint WITHOUT revealing the key; after 3 rounds " +
+			"the quiz closes still unrevealed (generate study material instead).",
+		parameters: z.object({
+			quiz_id: z.number().describe("The quiz_id returned by omb_quiz"),
+			answer: z.string().describe("The user's choice letter: A, B, C, or D"),
+			user_id: z.string().optional().describe("Learner id (default 'local')"),
+		}),
+		async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
+			const s = getState(ctx?.cwd ?? process.cwd());
+			const quiz = s.db.getActiveQuiz(params.quiz_id);
+			const fail = (reason: string) => ({
+				content: [{ type: "text" as const, text: JSON.stringify({ ok: false, reason }) }],
+			});
+			if (!quiz) return fail("unknown quiz_id");
+			if (quiz.status !== "open") return fail(`quiz already ${quiz.status}`);
+			const choice = "ABCD".indexOf(params.answer.trim().toUpperCase().charAt(0));
+			if (choice < 0 || choice >= quiz.choices.length) return fail("answer must be A-D");
+
+			const correct = choice === quiz.answerIdx;
+			// only the FIRST attempt hits the learner record (retries are scaffolded practice)
+			if (!quiz.graded) {
+				const q = s.db.assign(quiz.question, quiz.kcHint);
+				s.db.recordOutcome(params.user_id ?? "local", q, correct ? 1 : 0);
+				s.db.updateActiveQuiz(quiz.id, { graded: true });
+				void rebuildDashboardWithMastery(s);
+				maybeRetrain(s);
+				appendJsonl(s.p.interventionsLog, {
+					type: "grade",
+					kc: quiz.kcHint,
+					kc_id: q.kcId,
+					q_id: q.qId,
+					correct: correct ? 1 : 0,
+					bank_quiz: true,
+					ts: nowTs(),
+				});
+			}
+			if (correct) {
+				s.db.updateActiveQuiz(quiz.id, { status: "solved" });
+				const kcId = s.db.kcIdByName(quiz.kcHint) ?? 0;
+				const mastery = kcId ? await estimateMastery(s.db, s.p, kcId, masteryOptions) : undefined;
+				return {
+					content: [
+						{
+							type: "text" as const,
+							text: JSON.stringify({
+								ok: true,
+								correct: true,
+								first_attempt: quiz.rounds === 0,
+								mastery: mastery ? Number(mastery.value.toFixed(3)) : undefined,
+								reminder: "Follow up with ONE deepening resource or a transfer challenge.",
+							}),
+						},
+					],
+				};
+			}
+			const rounds = quiz.rounds + 1;
+			if (rounds >= 3) {
+				s.db.updateActiveQuiz(quiz.id, { status: "exhausted", rounds });
+				return {
+					content: [
+						{
+							type: "text" as const,
+							text: JSON.stringify({
+								ok: true,
+								correct: false,
+								status: "exhausted",
+								reminder:
+									"3 hint rounds used. Do NOT reveal the answer; the item stays open for spaced retrieval. GENERATE a material page for this concept via omb_material now.",
+							}),
+						},
+					],
+				};
+			}
+			const bankQuestion: BankQuestion = {
+				q_id: quiz.bankQId,
+				kc_id: 0,
+				kc_ids: [],
+				q: quiz.question,
+				choices: quiz.choices,
+				answer_idx: quiz.answerIdx,
+				difficulty: 0,
+			};
+			const eliminated = pickElimination(bankQuestion, choice, quiz.eliminated);
+			const eliminatedList = eliminated !== undefined ? [...quiz.eliminated, eliminated] : quiz.eliminated;
+			s.db.updateActiveQuiz(quiz.id, { rounds, eliminated: eliminatedList });
+			return {
+				content: [
+					{
+						type: "text" as const,
+						text: JSON.stringify({
+							ok: true,
+							correct: false,
+							round: rounds,
+							eliminated_choice:
+								eliminated !== undefined ? `${"ABCD"[eliminated]}) ${quiz.choices[eliminated]}` : undefined,
+							note:
+								rounds === 1
+									? "Orient: restate the core tension; point WHERE the answer lives. Do not reveal."
+									: "Narrow: use the eliminated choice to break the user's misconception. Do not reveal.",
 						}),
 					},
 				],
@@ -437,6 +759,39 @@ export default function ohMyBrain(pi: ExtensionAPI): void {
 		},
 	});
 
+	pi.registerTool({
+		name: "omb_prefs",
+		label: "Set learning preferences",
+		description:
+			"oh-my-brain harness tool: persist the user's stated learning preferences so the harness " +
+			"ENFORCES them mechanically. Call whenever the user asks to snooze learning checks, wants " +
+			"fewer/normal intervention frequency, or easier/harder quizzes.",
+		parameters: z.object({
+			snooze_minutes: z
+				.number()
+				.optional()
+				.describe("Silence all interventions for this many minutes (0 clears the snooze)"),
+			frequency: z.enum(["fewer", "normal"]).optional().describe("Intervention frequency"),
+			difficulty: z.enum(["easier", "normal", "harder"]).optional().describe("Quiz difficulty bias"),
+		}),
+		async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
+			const s = getState(ctx?.cwd ?? process.cwd());
+			if (params.snooze_minutes !== undefined) {
+				s.db.setPreference("snooze_until", String(Date.now() / 1000 + params.snooze_minutes * 60));
+			}
+			if (params.frequency) s.db.setPreference("frequency", params.frequency);
+			if (params.difficulty) s.db.setPreference("difficulty", params.difficulty);
+			const snoozeUntil = Number(s.db.getPreference("snooze_until") ?? 0);
+			const active = {
+				snooze_minutes_remaining: Math.max(0, Math.round((snoozeUntil - Date.now() / 1000) / 60)),
+				frequency: s.db.getPreference("frequency") ?? "normal",
+				difficulty: s.db.getPreference("difficulty") ?? "normal",
+			};
+			appendJsonl(s.p.interventionsLog, { type: "prefs", ...active, ts: nowTs() });
+			return { content: [{ type: "text" as const, text: JSON.stringify(active) }] };
+		},
+	});
+
 	// -------------------------------------------------------------- commands
 
 	pi.registerCommand("omb-status", {
@@ -452,7 +807,7 @@ export default function ohMyBrain(pi: ExtensionAPI): void {
 		description: "Rebuild the learning dashboard and show its link",
 		handler: async (_args, ctx) => {
 			const s = getState(ctx.cwd);
-			const out = rebuildDashboard(s);
+			const out = await rebuildDashboardWithMastery(s);
 			const server = await ensureStudyServer(s);
 			const link = server ? `http://localhost:${server.port}/dashboard.html` : `file://${out}`;
 			ctx.ui.notify(`Learning dashboard: ${link}`, "info");

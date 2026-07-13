@@ -16,6 +16,7 @@
 import { Database } from "bun:sqlite";
 import * as fs from "node:fs";
 import * as path from "node:path";
+import { matchKc, normalizeHint } from "./kc-normalize";
 import type { QuestionRef, SequenceRow } from "./kc-store";
 import { readSequences } from "./kc-store";
 import type { OmbPaths } from "./paths";
@@ -75,6 +76,24 @@ export class OmbDb {
 				key TEXT PRIMARY KEY,
 				value TEXT NOT NULL
 			);
+			CREATE TABLE IF NOT EXISTS kc_aliases (
+				alias TEXT PRIMARY KEY,
+				kc_id INTEGER NOT NULL REFERENCES kcs(id),
+				tier TEXT NOT NULL
+			);
+			CREATE TABLE IF NOT EXISTS active_quizzes (
+				id INTEGER PRIMARY KEY AUTOINCREMENT,
+				bank_q_id TEXT NOT NULL,
+				question TEXT NOT NULL,
+				choices TEXT NOT NULL,
+				answer_idx INTEGER NOT NULL,
+				kc_hint TEXT NOT NULL,
+				status TEXT NOT NULL DEFAULT 'open',
+				rounds INTEGER NOT NULL DEFAULT 0,
+				eliminated TEXT NOT NULL DEFAULT '[]',
+				graded INTEGER NOT NULL DEFAULT 0,
+				created_ts REAL NOT NULL
+			);
 		`);
 	}
 
@@ -84,31 +103,57 @@ export class OmbDb {
 
 	// ------------------------------------------------------------- KC store
 
+	/**
+	 * Resolve a kc hint to an existing KC id: exact name, recorded alias, or
+	 * conservative fuzzy match (which records a new alias for stability).
+	 * Returns undefined when the hint is genuinely new.
+	 */
+	resolveKcId(kcHint: string, options?: { recordAlias?: boolean }): number | undefined {
+		const hint = normalizeHint(kcHint);
+		if (!hint) return undefined;
+		const exact = this.#db.query<{ id: number }, [string]>("SELECT id FROM kcs WHERE name = ?").get(hint);
+		if (exact) return exact.id;
+		const alias = this.#db
+			.query<{ kc_id: number }, [string]>("SELECT kc_id FROM kc_aliases WHERE alias = ?")
+			.get(hint);
+		if (alias) return alias.kc_id;
+		const match = matchKc(hint, Object.values(this.kcNames()));
+		if (!match) return undefined;
+		const target = this.#db.query<{ id: number }, [string]>("SELECT id FROM kcs WHERE name = ?").get(match.name);
+		if (!target) return undefined;
+		if (options?.recordAlias !== false) {
+			this.#db
+				.query("INSERT OR IGNORE INTO kc_aliases (alias, kc_id, tier) VALUES (?, ?, ?)")
+				.run(hint, target.id, match.tier);
+		}
+		return target.id;
+	}
+
 	/** Return a stable (kcId, qId) for this question, creating ids as needed. */
 	assign(questionText: string, kcHint: string): QuestionRef {
 		const norm = normalize(questionText);
-		const hint = normalize(kcHint);
+		const hint = normalizeHint(kcHint);
 		const tx = this.#db.transaction(() => {
 			const existing = this.#db
 				.query<{ id: number; kc_id: number }, [string]>("SELECT id, kc_id FROM questions WHERE norm_text = ?")
 				.get(norm);
 			if (existing) return { kcId: existing.kc_id, qId: existing.id };
-			let kc = this.#db.query<{ id: number }, [string]>("SELECT id FROM kcs WHERE name = ?").get(hint);
-			if (!kc) {
+			let kcId = this.resolveKcId(hint);
+			if (kcId === undefined) {
 				this.#db
 					.query("INSERT INTO kcs (id, name) VALUES ((SELECT COALESCE(MAX(id), 0) + 1 FROM kcs), ?)")
 					.run(hint);
-				kc = this.#db.query<{ id: number }, [string]>("SELECT id FROM kcs WHERE name = ?").get(hint);
+				kcId = this.#db.query<{ id: number }, [string]>("SELECT id FROM kcs WHERE name = ?").get(hint)?.id;
 			}
-			if (!kc) throw new Error("kc insert failed");
+			if (!kcId) throw new Error("kc insert failed");
 			this.#db
 				.query(
 					"INSERT INTO questions (id, norm_text, kc_id) VALUES ((SELECT COALESCE(MAX(id), 0) + 1 FROM questions), ?, ?)",
 				)
-				.run(norm, kc.id);
+				.run(norm, kcId);
 			const q = this.#db.query<{ id: number }, [string]>("SELECT id FROM questions WHERE norm_text = ?").get(norm);
 			if (!q) throw new Error("question insert failed");
-			return { kcId: kc.id, qId: q.id };
+			return { kcId, qId: q.id };
 		});
 		return tx();
 	}
@@ -137,8 +182,18 @@ export class OmbDb {
 	}
 
 	kcIdByName(name: string): number | undefined {
-		const row = this.#db.query<{ id: number }, [string]>("SELECT id FROM kcs WHERE name = ?").get(normalize(name));
-		return row?.id;
+		// read-only resolution (no alias writes) so lookups stay side-effect free
+		return this.resolveKcId(name, { recordAlias: false });
+	}
+
+	kcAliases(): Record<string, { kcId: number; tier: string }> {
+		const out: Record<string, { kcId: number; tier: string }> = {};
+		for (const row of this.#db
+			.query<{ alias: string; kc_id: number; tier: string }, []>("SELECT alias, kc_id, tier FROM kc_aliases")
+			.all()) {
+			out[row.alias] = { kcId: row.kc_id, tier: row.tier };
+		}
+		return out;
 	}
 
 	// ------------------------------------------------------------- outcomes
@@ -210,6 +265,104 @@ export class OmbDb {
 				dimensions: JSON.parse(r.dimensions),
 			}))
 			.reverse();
+	}
+
+	// ---------------------------------------------------------- active quizzes
+
+	createActiveQuiz(quiz: {
+		bankQId: string;
+		question: string;
+		choices: string[];
+		answerIdx: number;
+		kcHint: string;
+	}): number {
+		this.#db
+			.query(
+				"INSERT INTO active_quizzes (bank_q_id, question, choices, answer_idx, kc_hint, created_ts) VALUES (?, ?, ?, ?, ?, ?)",
+			)
+			.run(
+				quiz.bankQId,
+				quiz.question,
+				JSON.stringify(quiz.choices),
+				quiz.answerIdx,
+				quiz.kcHint,
+				Date.now() / 1000,
+			);
+		return (this.#db.query<{ id: number }, []>("SELECT MAX(id) AS id FROM active_quizzes").get() as { id: number })
+			.id;
+	}
+
+	getActiveQuiz(id: number):
+		| {
+				id: number;
+				bankQId: string;
+				question: string;
+				choices: string[];
+				answerIdx: number;
+				kcHint: string;
+				status: string;
+				rounds: number;
+				eliminated: number[];
+				graded: boolean;
+		  }
+		| undefined {
+		const row = this.#db
+			.query<
+				{
+					id: number;
+					bank_q_id: string;
+					question: string;
+					choices: string;
+					answer_idx: number;
+					kc_hint: string;
+					status: string;
+					rounds: number;
+					eliminated: string;
+					graded: number;
+				},
+				[number]
+			>("SELECT * FROM active_quizzes WHERE id = ?")
+			.get(id);
+		if (!row) return undefined;
+		return {
+			id: row.id,
+			bankQId: row.bank_q_id,
+			question: row.question,
+			choices: JSON.parse(row.choices),
+			answerIdx: row.answer_idx,
+			kcHint: row.kc_hint,
+			status: row.status,
+			rounds: row.rounds,
+			eliminated: JSON.parse(row.eliminated),
+			graded: row.graded === 1,
+		};
+	}
+
+	updateActiveQuiz(
+		id: number,
+		fields: { status?: string; rounds?: number; eliminated?: number[]; graded?: boolean },
+	): void {
+		const current = this.getActiveQuiz(id);
+		if (!current) return;
+		this.#db
+			.query("UPDATE active_quizzes SET status = ?, rounds = ?, eliminated = ?, graded = ? WHERE id = ?")
+			.run(
+				fields.status ?? current.status,
+				fields.rounds ?? current.rounds,
+				JSON.stringify(fields.eliminated ?? current.eliminated),
+				(fields.graded ?? current.graded) ? 1 : 0,
+				id,
+			);
+	}
+
+	/** Bank q_ids ever served to this learner (for no-repeat selection). */
+	servedBankQIds(): Set<string> {
+		return new Set(
+			this.#db
+				.query<{ bank_q_id: string }, []>("SELECT bank_q_id FROM active_quizzes")
+				.all()
+				.map(r => r.bank_q_id),
+		);
 	}
 
 	// ----------------------------------------------------------- preferences

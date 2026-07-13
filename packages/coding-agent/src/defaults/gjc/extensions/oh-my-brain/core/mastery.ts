@@ -7,6 +7,7 @@
  * same degradation the original harness used.
  */
 import * as fs from "node:fs";
+import type { AktInference } from "./akt-infer";
 import type { OmbDb } from "./db";
 import type { SequenceRow } from "./kc-store";
 import type { OmbPaths } from "./paths";
@@ -87,21 +88,74 @@ export async function aktMastery(
 	}
 }
 
+/**
+ * Batch AKT mastery for many KCs in ONE python invocation (used by the
+ * dashboard). Returns {} on any failure so callers degrade softly.
+ */
+export async function aktMasteryBatch(
+	exec: PythonExec,
+	ktDir: string,
+	checkpoint: string,
+	history: Array<[number, number]>,
+	kcIds: number[],
+): Promise<Record<string, number>> {
+	try {
+		if (!fs.existsSync(checkpoint) || kcIds.length === 0) return {};
+		const code =
+			"import json,sys\n" +
+			"from kt.train import mastery\n" +
+			"payload=json.loads(sys.argv[1])\n" +
+			"out={}\n" +
+			"for kc in payload['kcs']:\n" +
+			"    try:\n" +
+			"        out[str(kc)]=mastery(payload['ckpt'], history=[tuple(h) for h in payload['history']], kc_id=kc)\n" +
+			"    except Exception:\n" +
+			"        pass\n" +
+			"print(json.dumps(out))";
+		const payload = JSON.stringify({ ckpt: checkpoint, history, kcs: kcIds });
+		const result = await exec("python3", ["-c", code, payload], { cwd: ktDir, timeout: 60_000 });
+		if (result.code !== 0) return {};
+		const parsed = JSON.parse(result.stdout.trim());
+		return typeof parsed === "object" && parsed !== null ? parsed : {};
+	} catch {
+		return {};
+	}
+}
+
 /** Best-available mastery estimate for one KC (model first, accuracy fallback). */
 export async function estimateMastery(
 	db: OmbDb,
 	paths: OmbPaths,
 	kcId: number,
-	options?: { exec?: PythonExec; ktDir?: string; pretrainedCheckpoint?: string },
+	options?: { exec?: PythonExec; ktDir?: string; pretrainedCheckpoint?: string; tsModel?: AktInference },
 ): Promise<MasteryEstimate> {
 	const history = latestUserHistory(db.readOutcomes());
 	const acc = recentAccuracy(history, kcId);
 	const streak = correctStreak(history, kcId);
+	const hasLocalCkpt = fs.existsSync(paths.aktCheckpoint);
+	// no locally trained model: the in-process TS pretrained weights answer
+	// instantly, with no Python dependency at all
+	if (!hasLocalCkpt && options?.tsModel) {
+		try {
+			const value = options.tsModel.mastery(
+				history.map(r => [r.kcId, r.correct] as [number, number]),
+				kcId,
+			);
+			return {
+				kcId,
+				value,
+				source: "akt-model",
+				attempts: acc.attempts,
+				recentCorrectStreak: streak,
+				recentAccuracy: acc.value,
+			};
+		} catch {
+			// out-of-vocab KC or corrupt weights: fall through
+		}
+	}
 	if (options?.exec && options.ktDir) {
 		// locally trained model wins; otherwise the shipped pretrained weights
-		const checkpoint = fs.existsSync(paths.aktCheckpoint)
-			? paths.aktCheckpoint
-			: (options.pretrainedCheckpoint ?? paths.aktCheckpoint);
+		const checkpoint = hasLocalCkpt ? paths.aktCheckpoint : (options.pretrainedCheckpoint ?? paths.aktCheckpoint);
 		const model = await aktMastery(
 			options.exec,
 			options.ktDir,

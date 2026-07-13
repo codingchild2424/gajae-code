@@ -53,7 +53,13 @@ export function startStudyServer(
 	const port = options?.port ?? STUDY_SERVER_PORT;
 	const server = http.createServer(async (req, res) => {
 		try {
-			const url = new URL(req.url ?? "/", `http://127.0.0.1:${port}`);
+			const url = new URL(req.url ?? "/", "http://127.0.0.1");
+			if (req.method === "GET" && url.pathname === "/omb-health") {
+				res.writeHead(200, { "Content-Type": "application/json" }).end(
+					JSON.stringify({ omb: true, root: paths.root }),
+				);
+				return;
+			}
 			if (req.method === "POST") {
 				if (url.pathname.replace(/\/+$/, "") !== "/record") {
 					res.writeHead(404).end();
@@ -89,10 +95,28 @@ export function startStudyServer(
 	return new Promise((resolve, reject) => {
 		server.once("error", reject);
 		server.listen(port, "127.0.0.1", () => {
+			const address = server.address();
+			const boundPort = typeof address === "object" && address ? address.port : port;
 			resolve({
-				port,
+				port: boundPort,
 				close: () => server.close(),
 			});
 		});
 	});
+}
+
+/** True when an oh-my-brain study server for THIS project answers on `port`. */
+export async function probeStudyServer(root: string, port: number, timeoutMs = 400): Promise<boolean> {
+	const controller = new AbortController();
+	const timer = setTimeout(() => controller.abort(), timeoutMs);
+	try {
+		const res = await fetch(`http://127.0.0.1:${port}/omb-health`, { signal: controller.signal });
+		if (!res.ok) return false;
+		const body = (await res.json()) as { omb?: boolean; root?: string };
+		return body.omb === true && body.root === root;
+	} catch {
+		return false;
+	} finally {
+		clearTimeout(timer);
+	}
 }

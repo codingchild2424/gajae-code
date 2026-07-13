@@ -14,6 +14,7 @@ import {
 import { CATALOG } from "../src/defaults/gjc/extensions/oh-my-brain/core/kc-catalog";
 import { appendPrompt, readJsonl } from "../src/defaults/gjc/extensions/oh-my-brain/core/logs";
 import {
+	aktMasteryBatch,
 	estimateMastery,
 	latestUserHistory,
 	recentAccuracy,
@@ -224,6 +225,81 @@ describe("OmbDb learner record (SQLite)", () => {
 	});
 });
 
+describe("KC fuzzy normalization", () => {
+	it("matchKc merges saturation-observed near-duplicates, conservatively", async () => {
+		const { matchKc } = await import("../src/defaults/gjc/extensions/oh-my-brain/core/kc-normalize");
+		const vocab = [...CATALOG];
+		expect(matchKc("race-conditions", vocab)?.tier).toBe("exact");
+		expect(matchKc("Python Recursion", vocab)?.name).toBe("recursion");
+		expect(matchKc("git-branch", vocab)?.name).toBe("git-branching-merging");
+		expect(matchKc("dead-locks", vocab)?.name).toBe("deadlocks");
+		expect(matchKc("mutexes-locks", vocab)?.name).toBe("locks-mutexes"); // token order
+		// must NOT merge: distinct concepts and ambiguous hints
+		expect(matchKc("sql-queries", vocab)).toBeUndefined();
+		expect(matchKc("python", vocab)).toBeUndefined(); // many candidates -> ambiguous
+		expect(matchKc("kubernetes-pod-scheduling", vocab)).toBeUndefined(); // genuinely new
+		expect(matchKc("sql-indexing", ["sql-joins", "sql-indexing"])?.name).toBe("sql-indexing");
+	});
+
+	it("assign() routes near-duplicate hints into existing KCs and records aliases", () => {
+		db.seedKcs(CATALOG);
+		const recursionId = db.kcIdByName("recursion");
+		const merged = db.assign("Why does deep recursion overflow in Python?", "python-recursion");
+		expect(merged.kcId).toBe(recursionId as number);
+		// alias recorded and reused on the next lookup
+		expect(db.kcAliases()["python-recursion"]).toEqual({ kcId: recursionId as number, tier: "token-subset" });
+		expect(db.kcIdByName("python-recursion")).toBe(recursionId as number);
+		// genuinely new concept still mints a new id
+		const minted = db.assign("What is a Kubernetes pod?", "kubernetes-pod-scheduling");
+		expect(minted.kcId).toBe(101);
+		// kcIdByName stays side-effect free for unknown hints
+		expect(db.kcIdByName("wasm-sandboxing")).toBeUndefined();
+		expect(Object.keys(db.kcAliases()).length).toBe(1);
+	});
+});
+
+describe("quiz bank (structural answer withholding)", () => {
+	it("selectQuestion matches difficulty to mastery and skips served items", async () => {
+		const { selectQuestion } = await import("../src/defaults/gjc/extensions/oh-my-brain/core/quiz-bank");
+		const mk = (i: number, d: number) => ({
+			q_id: `q${i}`,
+			kc_id: 1,
+			kc_ids: [1],
+			q: `q${i}?`,
+			choices: ["a", "b", "c", "d"],
+			answer_idx: 0,
+			difficulty: d,
+		});
+		const bank = { byKc: new Map([[1, [mk(0, 0.1), mk(1, 0.3), mk(2, 0.5), mk(3, 0.7), mk(4, 0.9)]]]), size: 5 };
+		expect(selectQuestion(bank, 1, 0.1, new Set())?.difficulty).toBeLessThan(0.4);
+		expect(selectQuestion(bank, 1, 0.95, new Set())?.difficulty).toBeGreaterThan(0.6);
+		expect(selectQuestion(bank, 1, 0.5, new Set())?.q_id).toBe("q2");
+		expect(selectQuestion(bank, 1, 0.5, new Set(["q0", "q1", "q2", "q3", "q4"]))).toBeUndefined();
+		expect(selectQuestion(bank, 99, 0.5, new Set())).toBeUndefined();
+	});
+
+	it("pickElimination never eliminates the answer or the user's pick", async () => {
+		const { pickElimination } = await import("../src/defaults/gjc/extensions/oh-my-brain/core/quiz-bank");
+		const q = {
+			q_id: "x",
+			kc_id: 1,
+			kc_ids: [1],
+			q: "?",
+			choices: ["a", "b", "c", "d"],
+			answer_idx: 1,
+			difficulty: 0.5,
+		};
+		const first = pickElimination(q, 0, []);
+		expect(first).not.toBe(1);
+		expect(first).not.toBe(0);
+		const second = pickElimination(q, 0, [first as number]);
+		expect(second).not.toBe(first);
+		expect(second).not.toBe(1);
+		// only the answer and the pick remain -> nothing left to eliminate
+		expect(pickElimination(q, 0, [2, 3])).toBeUndefined();
+	});
+});
+
 describe("debt status (SQLite-backed)", () => {
 	it("computes accrued/repaid/outstanding and renders the bar", () => {
 		for (const trigger of [true, true, true, false]) db.recordAssessment("s", fakeAssessment(trigger));
@@ -252,6 +328,22 @@ describe("mastery fallback", () => {
 		expect(est.source).toBe("recent-accuracy");
 		expect(est.value).toBeCloseTo(0.75);
 		expect(est.recentCorrectStreak).toBe(1);
+	});
+
+	it("aktMasteryBatch parses one batched python call and fails open", async () => {
+		const ckpt = path.join(tmpDir, "fake.pt");
+		fs.writeFileSync(ckpt, "x");
+		const okExec = async (_cmd: string, args: string[]) => {
+			const payload = JSON.parse(args[args.length - 1]);
+			expect(payload.kcs).toEqual([1, 2]);
+			return { stdout: '{"1": 0.8, "2": 0.4}\n', stderr: "", code: 0 };
+		};
+		const vals = await aktMasteryBatch(okExec, tmpDir, ckpt, [[1, 1]], [1, 2]);
+		expect(vals).toEqual({ "1": 0.8, "2": 0.4 });
+		// failure paths degrade to {}
+		const failExec = async () => ({ stdout: "", stderr: "boom", code: 1 });
+		expect(await aktMasteryBatch(failExec, tmpDir, ckpt, [], [1])).toEqual({});
+		expect(await aktMasteryBatch(okExec, tmpDir, path.join(tmpDir, "missing.pt"), [], [1])).toEqual({});
 	});
 
 	it("single-learner history uses only the latest user", () => {
@@ -287,6 +379,23 @@ describe("material page + study server", () => {
 		expect(slugify("Hello, World!  ")).toBe("hello-world");
 	});
 
+	it("health probe identifies same-project servers; port 0 binds ephemerally", async () => {
+		const { probeStudyServer } = await import("../src/defaults/gjc/extensions/oh-my-brain/core/study-server");
+		fs.mkdirSync(paths.learningDir, { recursive: true });
+		const server = await startStudyServer(paths, db, { port: 0 });
+		try {
+			expect(server.port).toBeGreaterThan(0);
+			expect(server.port).not.toBe(18787);
+			expect(await probeStudyServer(paths.root, server.port)).toBe(true);
+			// a DIFFERENT project root must not match this server
+			expect(await probeStudyServer("/some/other/root", server.port)).toBe(false);
+			// nothing listening -> false, fast
+			expect(await probeStudyServer(paths.root, 19999)).toBe(false);
+		} finally {
+			server.close();
+		}
+	});
+
 	it("records quiz outcomes into the DB via POST /record and serves learning files", async () => {
 		fs.mkdirSync(paths.learningDir, { recursive: true });
 		fs.writeFileSync(path.join(paths.learningDir, "dashboard.html"), "<html>dash</html>");
@@ -310,6 +419,27 @@ describe("material page + study server", () => {
 		} finally {
 			server.close();
 		}
+	});
+});
+
+describe("pure-TS AKT inference parity", () => {
+	it("matches torch outputs on the committed fixture (tol 1e-4)", async () => {
+		const { AktInference } = await import("../src/defaults/gjc/extensions/oh-my-brain/core/akt-infer");
+		const fixture = JSON.parse(
+			fs.readFileSync(path.join(import.meta.dir, "fixtures", "omb-akt-parity.json"), "utf-8"),
+		);
+		const model = new AktInference(fixture.weights);
+		for (const c of fixture.mastery_cases) {
+			const got = model.mastery(c.history, c.kc);
+			expect(Math.abs(got - c.expected)).toBeLessThan(1e-4);
+		}
+		const steps = fixture.multi_case.steps.map(([kcs, resp]: [number[], number]) => ({ kcs, resp }));
+		const preds = model.predict(steps);
+		for (let i = 0; i < preds.length; i++) {
+			expect(Math.abs(preds[i] - fixture.multi_case.expected[i])).toBeLessThan(1e-4);
+		}
+		// out-of-vocab guard mirrors the python behavior
+		expect(() => model.mastery([], 99)).toThrow();
 	});
 });
 
@@ -620,6 +750,151 @@ describe("extension integration (mock ExtensionAPI)", () => {
 			legacyMock.handlers.get("session_shutdown")?.({}, legacyMock.ctx);
 		} finally {
 			fs.rmSync(legacyDir, { recursive: true, force: true });
+		}
+	});
+
+	it("omb_prefs snooze/frequency mechanically suppress directive injection", async () => {
+		mock.handlers.get("session_start")?.({ type: "session_start" }, mock.ctx);
+		const prefs = mock.tools.get("omb_prefs");
+		// snooze: triggered prompt must NOT inject a directive
+		await prefs?.execute("t", { snooze_minutes: 60 }, undefined, undefined, mock.ctx);
+		const snoozed = (await mock.handlers.get("before_agent_start")?.(
+			{ type: "before_agent_start", prompt: "그냥 다 해줘", systemPrompt: [] },
+			mock.ctx,
+		)) as { message?: unknown };
+		expect(snoozed.message).toBeUndefined();
+		const interventions = readJsonl(paths.interventionsLog);
+		expect(interventions.at(-1)?.type).toBe("suppressed");
+		// clearing the snooze restores injection
+		await prefs?.execute("t", { snooze_minutes: 0 }, undefined, undefined, mock.ctx);
+		const restored = (await mock.handlers.get("before_agent_start")?.(
+			{ type: "before_agent_start", prompt: "그냥 다 해줘", systemPrompt: [] },
+			mock.ctx,
+		)) as { message?: { customType: string } };
+		expect(restored.message?.customType).toBe("oh-my-brain-directive");
+		// "fewer": mid-strength triggers suppressed, max-strength pass
+		await prefs?.execute("t", { frequency: "fewer" }, undefined, undefined, mock.ctx);
+		const midStrength = (await mock.handlers.get("before_agent_start")?.(
+			// specific_target present -> regex score 0.75 < 0.9
+			{ type: "before_agent_start", prompt: "고쳐줘 app.py", systemPrompt: [] },
+			mock.ctx,
+		)) as { message?: unknown };
+		expect(midStrength.message).toBeUndefined();
+		const maxStrength = (await mock.handlers.get("before_agent_start")?.(
+			{ type: "before_agent_start", prompt: "그냥 다 해줘", systemPrompt: [] },
+			mock.ctx,
+		)) as { message?: { customType: string } };
+		expect(maxStrength.message?.customType).toBe("oh-my-brain-directive");
+	});
+
+	it("omb_quiz serves bank items with the answer withheld; omb_quiz_answer grades in-extension", async () => {
+		// fixture kt dir with a tiny bank, wired via OMB_KT_DIR
+		const ktFixture = fs.mkdtempSync(path.join(os.tmpdir(), "omb-ktdir-"));
+		const projDir = fs.mkdtempSync(path.join(os.tmpdir(), "omb-quizproj-"));
+		try {
+			fs.mkdirSync(path.join(ktFixture, "synth", "data"), { recursive: true });
+			const bank = [
+				{
+					q_id: "045_000",
+					kc_id: 45,
+					kc_ids: [45],
+					q: "Which condition enables deadlock?",
+					choices: ["circular wait", "more RAM", "fast CPU", "logging"],
+					answer_idx: 0,
+					difficulty: 0.4,
+				},
+				{
+					q_id: "045_001",
+					kc_id: 45,
+					kc_ids: [45, 46],
+					q: "Deadlock vs race: key difference?",
+					choices: ["blocking forever", "wrong values", "slow IO", "GC pauses"],
+					answer_idx: 0,
+					difficulty: 0.7,
+				},
+			];
+			fs.writeFileSync(
+				path.join(ktFixture, "synth", "data", "questions.jsonl"),
+				bank.map(b => JSON.stringify(b)).join("\n"),
+			);
+			process.env.OMB_KT_DIR = ktFixture;
+			const qMock = makeMockPi(projDir);
+			ohMyBrain(qMock.pi);
+			const qPaths = resolveOmbPaths(projDir);
+			fs.mkdirSync(qPaths.logsDir, { recursive: true });
+			fs.writeFileSync(qPaths.onboardedMarker, "shown\n");
+			qMock.handlers.get("session_start")?.({ type: "session_start" }, qMock.ctx);
+
+			const quizTool = qMock.tools.get("omb_quiz");
+			const served = JSON.parse(
+				(await quizTool?.execute("t", { kc_hint: "deadlocks" }, undefined, undefined, qMock.ctx))?.content[0]
+					.text ?? "{}",
+			);
+			expect(served.available).toBe(true);
+			expect(served.question).toContain("deadlock");
+			// the answer key must not appear anywhere in the tool result
+			expect(JSON.stringify(served)).not.toContain("answer_idx");
+
+			const answerTool = qMock.tools.get("omb_quiz_answer");
+			const wrong1 = JSON.parse(
+				(await answerTool?.execute("t", { quiz_id: served.quiz_id, answer: "B" }, undefined, undefined, qMock.ctx))
+					?.content[0].text ?? "{}",
+			);
+			expect(wrong1.correct).toBe(false);
+			expect(wrong1.round).toBe(1);
+			// elimination hint is a wrong choice, never the key (index 0) nor the pick (B)
+			expect(wrong1.eliminated_choice).toBeDefined();
+			expect(String(wrong1.eliminated_choice).startsWith("A")).toBe(false);
+			expect(String(wrong1.eliminated_choice).startsWith("B")).toBe(false);
+			const wrong2 = JSON.parse(
+				(await answerTool?.execute("t", { quiz_id: served.quiz_id, answer: "C" }, undefined, undefined, qMock.ctx))
+					?.content[0].text ?? "{}",
+			);
+			expect(wrong2.round).toBe(2);
+			const wrong3 = JSON.parse(
+				(await answerTool?.execute("t", { quiz_id: served.quiz_id, answer: "D" }, undefined, undefined, qMock.ctx))
+					?.content[0].text ?? "{}",
+			);
+			expect(wrong3.status).toBe("exhausted");
+			expect(JSON.stringify(wrong3)).not.toContain("circular wait"); // still unrevealed
+			// closed quizzes reject further answers
+			const after = JSON.parse(
+				(await answerTool?.execute("t", { quiz_id: served.quiz_id, answer: "A" }, undefined, undefined, qMock.ctx))
+					?.content[0].text ?? "{}",
+			);
+			expect(after.ok).toBe(false);
+
+			// only the FIRST attempt was recorded, as incorrect
+			const dbView = new OmbDb(qPaths.dbFile);
+			try {
+				expect(dbView.outcomeCount()).toBe(1);
+				expect(dbView.repaidCount()).toBe(0);
+			} finally {
+				dbView.close();
+			}
+
+			// second quiz on the same KC serves the remaining item, then runs dry
+			const served2 = JSON.parse(
+				(await quizTool?.execute("t", { kc_hint: "deadlocks" }, undefined, undefined, qMock.ctx))?.content[0]
+					.text ?? "{}",
+			);
+			expect(served2.available).toBe(true);
+			expect(served2.quiz_id).not.toBe(served.quiz_id);
+			const solved = JSON.parse(
+				(await answerTool?.execute("t", { quiz_id: served2.quiz_id, answer: "A" }, undefined, undefined, qMock.ctx))
+					?.content[0].text ?? "{}",
+			);
+			expect(solved.correct).toBe(true);
+			const dry = JSON.parse(
+				(await quizTool?.execute("t", { kc_hint: "deadlocks" }, undefined, undefined, qMock.ctx))?.content[0]
+					.text ?? "{}",
+			);
+			expect(dry.available).toBe(false);
+			qMock.handlers.get("session_shutdown")?.({}, qMock.ctx);
+		} finally {
+			delete process.env.OMB_KT_DIR;
+			fs.rmSync(ktFixture, { recursive: true, force: true });
+			fs.rmSync(projDir, { recursive: true, force: true });
 		}
 	});
 });

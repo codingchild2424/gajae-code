@@ -15,19 +15,36 @@ PAD = 0  # kc ids are 1-based; 0 is padding
 
 
 class SequenceDataset(Dataset):
-    """(kc, correct) sequences -> fixed-length padded tensors with mask."""
+    """(kc, correct) sequences -> fixed-length padded tensors with mask.
 
-    def __init__(self, sequences: list[list[tuple[int, int]]], *, n_kc: int, max_len: int):
+    Steps may carry a single kc id or a list/tuple of up to `max_kcs` ids
+    (multi-KC items); mixed sequences are fine. With multi-KC steps present
+    (or force_multi), kc tensors are (L, K); otherwise (L,).
+    """
+
+    def __init__(self, sequences: list[list[tuple]], *, n_kc: int, max_len: int,
+                 max_kcs: int = 3, force_multi: bool = False):
         self.n_kc = n_kc
         self.max_len = max_len
+        multi = force_multi or any(
+            isinstance(k, (list, tuple)) and len(k) > 1
+            for seq in sequences for k, _ in seq)
+        self.multi = multi
         self.rows = []
         for seq in sequences:
             seq = seq[-max_len:]
-            kc = torch.full((max_len,), PAD, dtype=torch.long)
+            shape = (max_len, max_kcs) if multi else (max_len,)
+            kc = torch.full(shape, PAD, dtype=torch.long)
             resp = torch.zeros(max_len, dtype=torch.long)
             mask = torch.zeros(max_len, dtype=torch.bool)
             for i, (k, c) in enumerate(seq):
-                kc[i], resp[i], mask[i] = k, c, True
+                ks = list(k)[:max_kcs] if isinstance(k, (list, tuple)) else [k]
+                if multi:
+                    for j, kj in enumerate(ks):
+                        kc[i, j] = kj
+                else:
+                    kc[i] = ks[0]
+                resp[i], mask[i] = c, True
             self.rows.append((kc, resp, mask))
 
     def __len__(self):
@@ -50,20 +67,33 @@ class AKTModel(nn.Module):
         self.encoder = nn.TransformerEncoder(layer, num_layers=n_layers)
         self.head = nn.Linear(2 * d_model, 1)
 
+    def _kc_vec(self, kc: torch.Tensor) -> torch.Tensor:
+        """KC embedding for single (B, L) or multi-KC (B, L, K) input.
+
+        Multi-KC steps use the MEAN of the present (non-PAD) KC embeddings,
+        so the checkpoint format is identical for both input shapes.
+        """
+        if kc.dim() == 2:
+            return self.kc_emb(kc)
+        emb = self.kc_emb(kc)  # (B, L, K, d)
+        count = (kc != PAD).sum(-1).clamp(min=1).unsqueeze(-1)
+        return emb.sum(dim=2) / count
+
     def forward(self, kc: torch.Tensor, resp: torch.Tensor) -> torch.Tensor:
-        """kc, resp: (B, L) -> P(correct at each step's KC): (B, L).
+        """kc: (B, L) or (B, L, K); resp: (B, L) -> P(correct per step): (B, L).
 
         Step t sees interactions < t (causal shift), so position 0 uses only
         the KC prior.
         """
-        B, L = kc.shape
-        inter = self.kc_emb(kc) + self.resp_emb(resp.clamp(0, 1))
+        L = kc.shape[1]
+        kc_vec = self._kc_vec(kc)
+        inter = kc_vec + self.resp_emb(resp.clamp(0, 1))
         # shift history right so prediction at t doesn't see its own outcome
         hist = torch.zeros_like(inter)
         hist[:, 1:] = inter[:, :-1]
         causal = torch.triu(torch.ones(L, L, dtype=torch.bool, device=kc.device), diagonal=1)
         h = self.encoder(hist, mask=causal)
-        logits = self.head(torch.cat([h, self.kc_emb(kc)], dim=-1)).squeeze(-1)
+        logits = self.head(torch.cat([h, kc_vec], dim=-1)).squeeze(-1)
         return torch.sigmoid(logits)
 
     def save(self, path):

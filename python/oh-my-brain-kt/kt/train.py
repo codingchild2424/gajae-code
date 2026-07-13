@@ -33,6 +33,23 @@ def load_sequences_csv(path: Path | str) -> dict[str, list[tuple[int, int]]]:
     return seqs
 
 
+def load_sequences_jsonl(path: Path | str) -> dict[str, list[tuple[tuple[int, ...], int]]]:
+    """Group multi-KC interactions (kc_ids list) by student, ordered by t."""
+    import json
+
+    rows = []
+    with Path(path).open(encoding="utf-8") as f:
+        for line in f:
+            rec = json.loads(line)
+            kcs = tuple(rec.get("kc_ids") or [rec["kc_id"]])
+            rows.append((rec["student_id"], rec["t"], kcs, int(rec["correct"])))
+    rows.sort(key=lambda r: (r[0], r[1]))
+    seqs: dict[str, list[tuple[tuple[int, ...], int]]] = {}
+    for user, _, kcs, c in rows:
+        seqs.setdefault(user, []).append((kcs, c))
+    return seqs
+
+
 def pick_device(device: str | None = None) -> str:
     if device:
         return device
@@ -113,15 +130,22 @@ def split_students(seqs: dict[str, list], val_frac: float, test_frac: float,
     return train, val, test
 
 
-def run_training(csv_path: Path | str, ckpt_path: Path | str, *, epochs: int = 50,
+def _max_kc(entry) -> int:
+    kc, _ = entry
+    return max(kc) if isinstance(kc, (list, tuple)) else kc
+
+
+def run_training(csv_path: Path | str | None, ckpt_path: Path | str, *, epochs: int = 50,
                  d_model: int = 64, max_len: int = 64, lr: float = 1e-3,
                  device: str | None = None, seed: int | None = None,
                  init: Path | str | None = None, n_kc: int | None = None,
                  val_frac: float = 0.0, test_frac: float = 0.0,
-                 batch_size: int = 32, metrics_out: Path | str | None = None) -> list[float]:
+                 batch_size: int = 32, metrics_out: Path | str | None = None,
+                 interactions: Path | str | None = None) -> list[float]:
     device = pick_device(device)
-    seqs = load_sequences_csv(csv_path)
-    data_n_kc = max(kc for seq in seqs.values() for kc, _ in seq)
+    seqs = (load_sequences_jsonl(interactions) if interactions is not None
+            else load_sequences_csv(csv_path))
+    data_n_kc = max(_max_kc(e) for seq in seqs.values() for e in seq)
     if init is not None and n_kc is None:
         pre_n_kc = AKTModel.load(init).hparams["n_kc"]
         n_kc = max(data_n_kc, pre_n_kc)
@@ -138,7 +162,8 @@ def run_training(csv_path: Path | str, ckpt_path: Path | str, *, epochs: int = 5
     losses = train_model(model, ds, epochs=epochs, lr=lr, device=device,
                          seed=seed, batch_size=batch_size)
     metrics: dict = {
-        "device": device, "n_kc": n_kc, "d_model": d_model, "max_len": max_len,
+        "device": device, "multi_kc": bool(interactions is not None),
+        "n_kc": n_kc, "d_model": d_model, "max_len": max_len,
         "epochs": epochs, "lr": lr, "batch_size": batch_size,
         "students": {"train": len(train_seqs), "val": len(val_seqs), "test": len(test_seqs)},
         "interactions": sum(len(s) for s in seqs.values()),
@@ -195,9 +220,11 @@ if __name__ == "__main__":
     p.add_argument("--val-frac", type=float, default=0.0)
     p.add_argument("--test-frac", type=float, default=0.0)
     p.add_argument("--metrics-out", default=None)
+    p.add_argument("--interactions", default=None,
+                   help="multi-KC interactions jsonl (overrides --csv)")
     args = p.parse_args()
     run_training(args.csv, args.out, epochs=args.epochs, d_model=args.d_model,
                  max_len=args.max_len, lr=args.lr, device=args.device,
                  seed=args.seed, init=args.init, val_frac=args.val_frac,
                  test_frac=args.test_frac, batch_size=args.batch_size,
-                 metrics_out=args.metrics_out)
+                 metrics_out=args.metrics_out, interactions=args.interactions)

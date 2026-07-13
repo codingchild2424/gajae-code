@@ -1,9 +1,10 @@
 {
  "device": "cuda",
+ "multi_kc": true,
  "n_kc": 100,
  "d_model": 64,
  "max_len": 200,
- "epochs": 30,
+ "epochs": 20,
  "lr": 0.001,
  "batch_size": 256,
  "students": {
@@ -12,17 +13,17 @@
   "test": 400
  },
  "interactions": 289752,
- "final_train_loss": 0.5724475908705727,
- "train_seconds": 8.1,
+ "final_train_loss": 0.5756833506642488,
+ "train_seconds": 5.9,
  "warm_start": null,
  "val": {
-  "auc": 0.6560432785564098,
-  "acc": 0.6975033126438385,
+  "auc": 0.6555181688346668,
+  "acc": 0.6985145407629542,
   "n": 28678
  },
  "test": {
-  "auc": 0.6574460035958364,
-  "acc": 0.7140075114758659,
+  "auc": 0.6590138736148644,
+  "acc": 0.712651272777855,
   "n": 28756
  }
 }

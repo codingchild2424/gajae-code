@@ -262,7 +262,55 @@ an AKT trained on only 21 real outcomes rated a 0/7 KC at 0.95.
    normalization layer is the right next investment, and multi-KC tagging
    (~half of items) should eventually reach the KT model itself.
 
-## 11. Limitations
+## 11. Hardening round (same day, after review)
+
+All improvement items from the post-ship review were implemented and
+tested (47 bun + 28+ pytest units green throughout):
+
+1. **Dashboard model-mastery column restored** — the TS port had dropped
+   it; rebuilds now compute per-KC mastery (in-process TS inference, or
+   one batched python call when a locally trained checkpoint exists).
+2. **KC fuzzy normalization** (`core/kc-normalize.ts` + `kc_aliases`
+   table): near-duplicate hints merge into existing KCs via stemmed-token
+   subset / Levenshtein tiers, only when the candidate is UNIQUE
+   (ambiguity mints instead of guessing). Saturation-observed cases
+   ("python-recursion"→"recursion", "git-branch"→"git-branching-merging",
+   "dead-locks"→"deadlocks") are regression tests; "python" alone stays
+   ambiguous and "sql-queries" stays new, by design.
+3. **Multi-KC AKT** — steps may carry up to 3 KC ids; the model embeds
+   their MEAN (checkpoint format unchanged, single-KC parity asserted to
+   1e-6). Trained from `interactions_calibrated.jsonl`: test AUC 0.659 vs
+   0.657 single-KC — marginal, but the representation now matches the
+   44-56% multi-KC reality and ships as the pretrained weights.
+4. **Answer-key audit** — every bank item re-keyed by a stronger model
+   (gpt-5.5 via the harness's own codex provider). The 40-item pilot
+   found ~10% wrong keys and a large broken-item fraction (no correct /
+   multiple correct choices — spot-checked and confirmed genuine);
+   results in `logs/answer_audit.json`, bank rewritten, calibration →
+   dataset → pretraining re-run downstream.
+5. **Structural answer withholding** (`omb_quiz`/`omb_quiz_answer` +
+   `active_quizzes` table): quizzes are served from the audited bank with
+   the key stored only in SQLite — the model can no longer leak an answer
+   it never receives. Wrong attempts return an ELIMINATED wrong choice
+   (never the key, never the pick) to power the Socratic narrow hint;
+   after 3 rounds the item closes still unrevealed.
+6. **Mechanical preference enforcement** (`omb_prefs`): snoozes and
+   "fewer" frequency now suppress directives inside `before_agent_start`
+   (the model never sees them), and difficulty preferences bias bank-item
+   selection percentiles.
+7. **Study server**: `/omb-health` identity probe lets sessions reuse a
+   same-project server; port collisions fall back to an ephemeral port
+   persisted in `.study-port`.
+8. **Pure-TS AKT inference** (`core/akt-infer.ts` + `kt/export_weights.py`):
+   the full forward pass (causal shift, 2× post-norm transformer layers,
+   MHA, multi-KC mean) re-implemented in TypeScript; parity with torch
+   asserted at 1e-4 on committed fixtures. Mastery queries and dashboard
+   batches need NO Python unless a locally trained checkpoint exists.
+9. **Judge internalized**: blind-delegation judging now uses the
+   session's own model (title-generator pattern: modelRegistry.getApiKey
+   + completeSimple), falling back to Upstage solar-mini then regex.
+
+## 12. Limitations
 
 - Synthetic learners inherit the biases of small instruct models; the
   difficulty scale is anchored to what confuses these models, which only
